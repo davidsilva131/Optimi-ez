@@ -27,7 +27,15 @@ const elementIds = [
   "recovery-blocker",
   "build-change",
   "restore-anyway",
-  "clear-history"
+  "clear-history",
+  "custom-profile-name",
+  "custom-profile-id",
+  "custom-profile-actions",
+  "custom-profile-save",
+  "custom-profile-status",
+  "custom-profile-list",
+  "custom-profile-export",
+  "custom-profile-download"
 ];
 
 class FakeElement {
@@ -179,10 +187,19 @@ function guideFixture(overrides = {}) {
   };
 }
 
+function actionFixtures() {
+  return [
+    { id: "game-dvr-background-recording", risk: "low" },
+    { id: "spooler-no-printers", risk: "medium" },
+    { id: "diagtrack-privacy", risk: "low" }
+  ];
+}
+
 function overviewFixture(overrides = {}) {
   const profileIds = ["competitive", "story", "valorant", "cs2", "lol"];
   return {
     catalog_version: "0.1",
+    actions: actionFixtures(),
     profiles: profileIds.map((id, index) => ({
       id,
       version: "1",
@@ -1272,6 +1289,125 @@ test("the windows search guide renders as an informational card that links to se
   assert.equal(
     findAll(guideList, (element) => element.textContent === "Sin cambios").length,
     1
+  );
+});
+
+test("a custom profile is named saved previewed and exported", async () => {
+  let savedProfiles = [];
+  const exportedToml =
+    'schema_version = 1\nid = "my-profile"\nname = "My profile"\naction_ids = ["diagtrack-privacy"]\n';
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    list_custom_profiles: () => savedProfiles,
+    preview_profile: (args) =>
+      completed(previewFixture({ id: "preview-" + args.profileId, profile_id: args.profileId })),
+    recovery_status: completed(recoveryStatus()),
+    save_custom_profile: (args) => {
+      savedProfiles = [{ id: args.id, name: args.name, action_ids: args.actionIds }];
+      return { outcome: "saved", payload: savedProfiles[0] };
+    },
+    export_custom_profile: (args) => ({
+      outcome: "exported",
+      payload: { id: args.id, toml: exportedToml }
+    })
+  });
+
+  harness.elements.get("custom-profile-name").value = "My profile";
+  harness.elements.get("custom-profile-id").value = "my-profile";
+  const checkbox = findAll(
+    harness.elements.get("custom-profile-actions"),
+    (element) => element.tagName === "input"
+  ).find((element) => element.value === "diagtrack-privacy");
+  assert.ok(checkbox, "the catalog action is offered as a checkbox");
+  checkbox.checked = true;
+
+  harness.elements.get("custom-profile-save").click();
+  await settle();
+
+  const saveCall = harness.calls.find((call) => call.command === "save_custom_profile");
+  assert.equal(saveCall.args.id, "my-profile");
+  assert.equal(saveCall.args.name, "My profile");
+  assert.equal(saveCall.args.actionIds.join(","), "diagtrack-privacy");
+  assert.equal(
+    harness.elements.get("custom-profile-status").textContent,
+    "Saved profile My profile (my-profile)."
+  );
+  const selector = harness.elements.get("profile-selector");
+  const customButton = findAll(selector, (element) => element.tagName === "button").find(
+    (button) => button.textContent === "My profile"
+  );
+  assert.ok(customButton, "the custom profile joins the selector");
+  assert.equal(customButton.classList.contains("active"), true);
+  const lastPreview = harness.calls.filter((call) => call.command === "preview_profile").at(-1);
+  assert.equal(lastPreview.args.profileId, "my-profile");
+
+  const exportButton = findAll(
+    harness.elements.get("custom-profile-list"),
+    (element) => element.tagName === "button"
+  ).find((button) => button.textContent === "Export TOML");
+  exportButton.click();
+  await settle();
+
+  const exportCall = harness.calls.find((call) => call.command === "export_custom_profile");
+  assert.equal(exportCall.args.id, "my-profile");
+  assert.equal(harness.elements.get("custom-profile-export").value, exportedToml);
+  assert.equal(harness.elements.get("custom-profile-download").disabled, false);
+  assert.equal(harness.elements.get("custom-profile-status").textContent, "Exported my-profile.");
+
+  harness.switchLanguage("es");
+  assert.equal(
+    harness.elements.get("custom-profile-status").textContent,
+    "Exportado my-profile."
+  );
+  assert.equal(
+    findAll(selector, (element) => element.tagName === "button").find(
+      (button) => button.textContent === "My profile"
+    ) !== undefined,
+    true
+  );
+});
+
+test("a custom profile save refusal is translated and adds no profile", async () => {
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    list_custom_profiles: [],
+    preview_profile: completed(previewFixture()),
+    recovery_status: completed(recoveryStatus()),
+    save_custom_profile: {
+      outcome: "refused",
+      payload: {
+        reason: "builtin_profile_conflict",
+        detail: "custom profile id competitive is reserved by the catalog"
+      }
+    }
+  });
+
+  harness.elements.get("custom-profile-name").value = "Competitive copy";
+  harness.elements.get("custom-profile-id").value = "competitive";
+  const checkbox = findAll(
+    harness.elements.get("custom-profile-actions"),
+    (element) => element.tagName === "input"
+  ).find((element) => element.value === "diagtrack-privacy");
+  checkbox.checked = true;
+  harness.elements.get("custom-profile-save").click();
+  await settle();
+
+  assert.equal(
+    harness.elements.get("custom-profile-status").textContent,
+    "A custom profile cannot use a built-in profile identifier."
+  );
+  assert.equal(
+    findAll(
+      harness.elements.get("profile-selector"),
+      (element) => element.tagName === "button"
+    ).length,
+    5
+  );
+
+  harness.switchLanguage("es");
+  assert.equal(
+    harness.elements.get("custom-profile-status").textContent,
+    "Un perfil personalizado no puede usar el identificador de un perfil integrado."
   );
 });
 

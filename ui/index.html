@@ -68,6 +68,38 @@
         </div>
       </section>
 
+      <section class="rounded-panel border border-border bg-panel px-[22px] py-5" aria-labelledby="custom-profile-heading">
+        <div class="mb-4">
+          <h2 id="custom-profile-heading" class="text-section font-semibold uppercase tracking-[0.04em] text-muted" data-i18n="customProfile.title"></h2>
+          <p class="mt-1 text-detail text-muted" data-i18n="customProfile.hint"></p>
+        </div>
+        <div class="custom-profile-form">
+          <label class="field">
+            <span data-i18n="customProfile.name"></span>
+            <input id="custom-profile-name" class="input" type="text" maxlength="80" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span data-i18n="customProfile.identifier"></span>
+            <input id="custom-profile-id" class="input" type="text" maxlength="64" autocomplete="off" />
+          </label>
+        </div>
+        <p class="mt-2 text-detail text-muted" data-i18n="customProfile.identifierHint"></p>
+        <fieldset class="mt-4 border-0 p-0">
+          <legend class="text-label font-semibold uppercase tracking-[0.05em] text-muted" data-i18n="customProfile.actions"></legend>
+          <div id="custom-profile-actions" class="checkbox-list"></div>
+        </fieldset>
+        <div class="mt-4 flex flex-wrap items-center gap-3">
+          <button id="custom-profile-save" type="button" class="button border-accent-border bg-primary-surface text-accent enabled:hover:border-border-hover" data-i18n="customProfile.save"></button>
+          <p id="custom-profile-status" class="text-detail text-muted" role="status"></p>
+        </div>
+        <div id="custom-profile-list" class="mt-4 grid gap-3"></div>
+        <div class="mt-4 grid gap-2">
+          <p class="text-label font-semibold uppercase tracking-[0.05em] text-muted" data-i18n="customProfile.exportTitle"></p>
+          <textarea id="custom-profile-export" class="export-output" rows="6" readonly data-i18n-aria="customProfile.exportTitle"></textarea>
+          <button id="custom-profile-download" type="button" class="button w-fit" data-i18n="customProfile.download" disabled></button>
+        </div>
+      </section>
+
       <section class="rounded-panel border border-border bg-panel px-[22px] py-5" aria-labelledby="change-heading">
         <div class="mb-4 flex items-start justify-between gap-4">
           <div>

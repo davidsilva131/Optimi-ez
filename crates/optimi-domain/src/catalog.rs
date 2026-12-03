@@ -62,9 +62,16 @@ pub struct ProfileSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionSummary {
+    pub id: ActionId,
+    pub risk: Risk,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogOverview {
     pub catalog_version: String,
     pub profiles: Vec<ProfileSummary>,
+    pub actions: Vec<ActionSummary>,
     pub guides: Vec<Guide>,
 }
 
@@ -377,6 +384,14 @@ impl Catalog {
                     base_profile_id: profile.base_profile_id.clone(),
                     action_ids: profile.action_ids.clone(),
                     evidence: profile.evidence.clone(),
+                })
+                .collect(),
+            actions: self
+                .actions
+                .iter()
+                .map(|action| ActionSummary {
+                    id: action.id.clone(),
+                    risk: action.risk,
                 })
                 .collect(),
             guides: self.guides.clone(),

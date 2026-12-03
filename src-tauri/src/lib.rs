@@ -1,12 +1,17 @@
+pub mod custom_profiles;
 pub mod session;
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use custom_profiles::{
+    CustomProfileStore, CustomProfileStoreError, ProfileSelection, resolve_profile,
+};
 use optimi_domain::catalog::{Catalog, CatalogOverview};
 use optimi_domain::command::{
     AbandonedTransaction, Consent, RecoveryStatus, Refusal, RestoreReport,
 };
+use optimi_domain::custom_profile::CustomProfileSummary;
 use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, ReadOnlyJournal};
 use optimi_domain::model::{Preview, VerifiedChange};
@@ -14,22 +19,108 @@ use optimi_ipc::client::WorkerClient;
 use optimi_ipc::pipe::{PipeSpec, PipeTransport};
 use optimi_windows::WindowsSystemAdapter;
 use optimi_windows::journal::machine_journal_path;
+use serde::Serialize;
 use session::{Session, UiOutcome};
 use tauri::{Manager, State};
 
 struct AppState {
     session: Mutex<Session<WindowsSystemAdapter, ReadOnlyJournal, WorkerClient<PipeTransport>>>,
+    catalog: Catalog,
+    custom_profiles: CustomProfileStore,
+}
+
+#[derive(Debug, Serialize)]
+struct CustomProfileRefusal {
+    reason: String,
+    detail: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "outcome", content = "payload", rename_all = "snake_case")]
+enum CustomProfileSaveOutcome {
+    Saved(CustomProfileSummary),
+    Refused(CustomProfileRefusal),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "outcome", content = "payload", rename_all = "snake_case")]
+enum CustomProfileExportOutcome {
+    Exported { id: String, toml: String },
+    Refused(CustomProfileRefusal),
+}
+
+fn custom_profile_refusal(error: &CustomProfileStoreError) -> CustomProfileRefusal {
+    CustomProfileRefusal {
+        reason: error.reason().to_owned(),
+        detail: error.to_string(),
+    }
 }
 
 #[tauri::command]
-fn catalog_overview() -> CatalogOverview {
-    Catalog::embedded().overview()
+fn catalog_overview(state: State<'_, AppState>) -> CatalogOverview {
+    state.catalog.overview()
+}
+
+#[tauri::command]
+fn list_custom_profiles(state: State<'_, AppState>) -> Vec<CustomProfileSummary> {
+    state
+        .custom_profiles
+        .load(&state.catalog)
+        .iter()
+        .map(CustomProfileSummary::from)
+        .collect()
+}
+
+#[tauri::command]
+fn save_custom_profile(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+    action_ids: Vec<String>,
+) -> CustomProfileSaveOutcome {
+    match state
+        .custom_profiles
+        .create(&state.catalog, &id, &name, &action_ids)
+    {
+        Ok(profile) => CustomProfileSaveOutcome::Saved(CustomProfileSummary::from(&profile)),
+        Err(error) => CustomProfileSaveOutcome::Refused(custom_profile_refusal(&error)),
+    }
+}
+
+#[tauri::command]
+fn export_custom_profile(state: State<'_, AppState>, id: String) -> CustomProfileExportOutcome {
+    let profile_id = match ProfileId::parse(id.as_str()) {
+        Ok(profile_id) => profile_id,
+        Err(_) => {
+            return CustomProfileExportOutcome::Refused(CustomProfileRefusal {
+                reason: "invalid_id".to_owned(),
+                detail: format!("invalid custom profile id {id}"),
+            });
+        }
+    };
+    match state.custom_profiles.export(&state.catalog, &profile_id) {
+        Ok(toml) => CustomProfileExportOutcome::Exported {
+            id: profile_id.to_string(),
+            toml,
+        },
+        Err(error) => CustomProfileExportOutcome::Refused(custom_profile_refusal(&error)),
+    }
 }
 
 #[tauri::command]
 fn preview_profile(state: State<'_, AppState>, profile_id: String) -> UiOutcome<Preview> {
     match ProfileId::parse(profile_id.as_str()) {
-        Ok(profile_id) => lock(&state.session).preview(&profile_id).into(),
+        Ok(profile_id) => {
+            match resolve_profile(&state.catalog, &state.custom_profiles, &profile_id) {
+                Some(ProfileSelection::BuiltIn) => lock(&state.session).preview(&profile_id).into(),
+                Some(ProfileSelection::Custom(action_ids)) => lock(&state.session)
+                    .preview_actions(&profile_id, &action_ids)
+                    .into(),
+                None => UiOutcome::Refused(Refusal::UnknownProfile {
+                    profile_id: profile_id.to_string(),
+                }),
+            }
+        }
         Err(_) => UiOutcome::Refused(Refusal::UnknownProfile { profile_id }),
     }
 }
@@ -139,11 +230,16 @@ pub fn run() {
             );
             app.manage(AppState {
                 session: Mutex::new(session),
+                catalog: Catalog::embedded(),
+                custom_profiles: CustomProfileStore::local(),
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             catalog_overview,
+            list_custom_profiles,
+            save_custom_profile,
+            export_custom_profile,
             preview_profile,
             apply_preview,
             undo_transaction,
