@@ -6,8 +6,9 @@ use optimi_domain::command::{
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{
-    Evidence, MeasurementStatus, Observation, Preview, Risk, ServiceRunState, ServiceStartType,
-    ServiceState, VerifiedChange, WindowsIdentity, WindowsProductType, WindowsVersion,
+    Evidence, MeasurementStatus, Observation, Operation, OperationSnapshot, Preview, Risk,
+    ServiceRunState, ServiceStartType, ServiceState, VerifiedChange, WindowsIdentity,
+    WindowsProductType, WindowsVersion,
 };
 use optimi_ipc::{PROTOCOL_VERSION, Response, ResponseBody};
 
@@ -53,7 +54,6 @@ pub fn preview(id: &str) -> Preview {
         }),
         actions: vec![optimi_domain::model::ActionPreview {
             action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
-            service: "DiagTrack".to_owned(),
             risk: Risk::Low,
             evidence: Evidence {
                 source: "Microsoft Learn".to_owned(),
@@ -62,8 +62,11 @@ pub fn preview(id: &str) -> Preview {
                 measurement: MeasurementStatus::NotMeasured,
                 claim_key: "claim.diagtrack-privacy".to_owned(),
             },
-            target: target(),
-            observed: Observation::observed(running()),
+            operation: Operation::Service {
+                service: "DiagTrack".to_owned(),
+                target: target(),
+            },
+            observed: Observation::observed(OperationSnapshot::Service { state: running() }),
             disposition: optimi_domain::model::Disposition::Applicable,
             reason: optimi_domain::model::DispositionReason::TargetDiffers,
         }],
@@ -74,8 +77,7 @@ pub fn verified_change() -> VerifiedChange {
     VerifiedChange {
         transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
         action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
-        service: "DiagTrack".to_owned(),
-        verified_state: target(),
+        operation: OperationSnapshot::Service { state: target() },
     }
 }
 
@@ -119,8 +121,11 @@ pub fn abandoned() -> AbandonedTransaction {
     AbandonedTransaction {
         transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
         action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
-        service: "DiagTrack".to_owned(),
-        observed: Observation::observed(running()),
+        operation: Operation::Service {
+            service: "DiagTrack".to_owned(),
+            target: target(),
+        },
+        observed: Observation::observed(OperationSnapshot::Service { state: running() }),
     }
 }
 

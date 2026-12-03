@@ -1,5 +1,6 @@
 debug
 target
+target-s3-registry
 **/*.rs.bk
 *.pdb
 **/mutants.out*/

@@ -2,6 +2,7 @@ use crate::model::{
     ActivePowerPlan, AntiCheatState, ReadFailure, ServiceState, WindowsIdentity, WindowsVersion,
     WriteFailure,
 };
+use crate::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 
 pub trait SystemAdapter: Send + Sync {
     fn windows_version(&self) -> Result<WindowsVersion, ReadFailure>;
@@ -10,4 +11,12 @@ pub trait SystemAdapter: Send + Sync {
     fn active_power_plan(&self) -> Result<ActivePowerPlan, ReadFailure>;
     fn anti_cheat_state(&self) -> Result<AntiCheatState, ReadFailure>;
     fn write_service_state(&self, service: &str, target: ServiceState) -> Result<(), WriteFailure>;
+    fn registry_setting(&self, setting: RegistrySettingId)
+    -> Result<RegistrySnapshot, ReadFailure>;
+    fn write_registry_setting(
+        &self,
+        setting: RegistrySettingId,
+        value: &RegistryData,
+    ) -> Result<(), WriteFailure>;
+    fn delete_registry_setting(&self, setting: RegistrySettingId) -> Result<(), WriteFailure>;
 }

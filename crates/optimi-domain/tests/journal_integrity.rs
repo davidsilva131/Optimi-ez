@@ -5,13 +5,15 @@ use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::command::{CommandFailure, CommandOutcome, DomainService};
 use optimi_domain::id::{ActionId, TransactionId};
 use optimi_domain::journal::{
-    ClearedHistory, FileJournal, JournalKey, JournalRecord, JournalStore, TransactionState,
+    ClearedHistory, FileJournal, JournalKey, JournalOperation, JournalRecord, JournalStore,
+    TransactionState,
 };
 use optimi_domain::model::{
-    ActivePowerPlan, AntiCheatState, Observation, ReadFailure, ServiceRunState, ServiceSnapshot,
-    ServiceStartType, ServiceState, WindowsIdentity, WindowsProductType, WindowsVersion,
-    WriteFailure,
+    ActivePowerPlan, AntiCheatState, Observation, OperationSnapshot, ReadFailure, ServiceRunState,
+    ServiceSnapshot, ServiceStartType, ServiceState, WindowsIdentity, WindowsProductType,
+    WindowsVersion, WriteFailure,
 };
+use optimi_domain::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 
 #[derive(Clone)]
 struct FakeAdapter {
@@ -64,6 +66,22 @@ impl SystemAdapter for FakeAdapter {
         lock(&self.writes).push(target);
         Ok(())
     }
+
+    fn registry_setting(&self, _: RegistrySettingId) -> Result<RegistrySnapshot, ReadFailure> {
+        Err(ReadFailure::NotFound)
+    }
+
+    fn write_registry_setting(
+        &self,
+        _: RegistrySettingId,
+        _: &RegistryData,
+    ) -> Result<(), WriteFailure> {
+        Err(WriteFailure::NotFound)
+    }
+
+    fn delete_registry_setting(&self, _: RegistrySettingId) -> Result<(), WriteFailure> {
+        Err(WriteFailure::NotFound)
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -110,17 +128,19 @@ fn record() -> JournalRecord {
     JournalRecord {
         transaction_id: transaction(),
         action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
-        service: "DiagTrack".to_owned(),
-        snapshot: ServiceSnapshot {
-            service: "DiagTrack".to_owned(),
-            existed: true,
-            state: Some(running_automatic()),
-        },
-        target: stopped_disabled(),
         windows_version: windows_version(),
         interactive_identity: identity(),
         state: TransactionState::Applying,
-        observed: Observation::observed(running_automatic()),
+        operation: JournalOperation::Service {
+            service: "DiagTrack".to_owned(),
+            snapshot: ServiceSnapshot {
+                service: "DiagTrack".to_owned(),
+                existed: true,
+                state: Some(running_automatic()),
+            },
+            target: stopped_disabled(),
+            observed: Observation::observed(running_automatic()),
+        },
     }
 }
 
@@ -211,6 +231,71 @@ fn restore(
 }
 
 #[test]
+fn a_legacy_service_journal_record_still_verifies_and_restores() {
+    let scratch = Scratch::new("legacy");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("legacy-service-journal.json");
+    std::fs::copy(&fixture, &scratch.journal).expect("legacy fixture is copied");
+    let domain = DomainService::new(
+        FakeAdapter::at(stopped_disabled()),
+        FileJournal::new(
+            &scratch.journal,
+            JournalKey::new([0x27; JournalKey::LENGTH]),
+        ),
+    );
+
+    let legacy = TransactionId::parse("tx-legacy").expect("transaction id is valid");
+    let outcome = domain.restore_transaction(&legacy);
+
+    let CommandOutcome::Completed(change) = outcome else {
+        panic!("legacy service record must restore, found {outcome:?}");
+    };
+    assert_eq!(change.transaction_id, legacy);
+    assert_eq!(
+        change.operation,
+        OperationSnapshot::Service {
+            state: running_automatic()
+        }
+    );
+    let records = FileJournal::new(
+        &scratch.journal,
+        JournalKey::new([0x27; JournalKey::LENGTH]),
+    )
+    .records()
+    .expect("restored legacy journal verifies");
+    assert_eq!(records[0].state, TransactionState::Restored);
+}
+
+#[test]
+fn a_tampered_legacy_record_is_rejected_after_the_format_extension() {
+    let scratch = Scratch::new("legacy-tampered");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("legacy-service-journal.json");
+    std::fs::copy(&fixture, &scratch.journal).expect("legacy fixture is copied");
+    let tampered = std::fs::read_to_string(&scratch.journal)
+        .expect("legacy fixture is readable")
+        .replace("\"build\": 22631", "\"build\": 26100");
+    std::fs::write(&scratch.journal, tampered).expect("legacy fixture is tampered");
+
+    let domain = DomainService::new(
+        FakeAdapter::at(stopped_disabled()),
+        FileJournal::new(
+            &scratch.journal,
+            JournalKey::new([0x27; JournalKey::LENGTH]),
+        ),
+    );
+
+    assert_eq!(
+        domain.restore_transaction(&transaction()),
+        CommandOutcome::Failed(CommandFailure::JournalRead)
+    );
+}
+
+#[test]
 fn a_tampered_snapshot_state_invalidates_the_journal_and_writes_nothing() {
     let scratch = Scratch::new("snapshot");
     scratch.seed();
@@ -262,7 +347,12 @@ fn a_valid_signed_journal_restores_the_recorded_snapshot() {
         panic!("one signed record must restore, found {outcome:?}");
     };
     assert_eq!(change.transaction_id, transaction());
-    assert_eq!(change.verified_state, running_automatic());
+    assert_eq!(
+        change.operation,
+        OperationSnapshot::Service {
+            state: running_automatic()
+        }
+    );
     assert_eq!(writes, 1);
     let records = FileJournal::new(&scratch.journal, key())
         .records()

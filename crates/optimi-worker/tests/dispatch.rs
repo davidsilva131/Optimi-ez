@@ -127,11 +127,12 @@ impl WorkerCommands for HugeReport {
                 .expect("transaction id is valid"),
                 action_id: optimi_domain::id::ActionId::parse("diagtrack-privacy")
                     .expect("action id is valid"),
-                service: "DiagTrack".to_owned(),
-                verified_state: optimi_domain::model::ServiceState {
-                    run_state: optimi_domain::model::ServiceRunState::Running,
-                    start_type: optimi_domain::model::ServiceStartType::Automatic,
-                    delayed_start: true,
+                operation: optimi_domain::model::OperationSnapshot::Service {
+                    state: optimi_domain::model::ServiceState {
+                        run_state: optimi_domain::model::ServiceRunState::Running,
+                        start_type: optimi_domain::model::ServiceStartType::Automatic,
+                        delayed_start: true,
+                    },
                 },
             })
             .collect();

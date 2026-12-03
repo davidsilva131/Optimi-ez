@@ -5,8 +5,8 @@ use optimi_domain::command::{
 use optimi_domain::id::{ActionId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{
-    Gate, Observation, ReadFailure, ServiceRunState, ServiceStartType, ServiceState,
-    VerifiedChange, WindowsProductType, WindowsVersion,
+    Gate, Observation, OperationSnapshot, ReadFailure, ServiceRunState, ServiceStartType,
+    ServiceState, VerifiedChange, WindowsProductType, WindowsVersion,
 };
 use serde_json::json;
 
@@ -56,11 +56,12 @@ fn verified_change_serializes_the_read_back_state() {
     let change = VerifiedChange {
         transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
         action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
-        service: "DiagTrack".to_owned(),
-        verified_state: ServiceState {
-            run_state: optimi_domain::model::ServiceRunState::Stopped,
-            start_type: ServiceStartType::Disabled,
-            delayed_start: false,
+        operation: OperationSnapshot::Service {
+            state: ServiceState {
+                run_state: optimi_domain::model::ServiceRunState::Stopped,
+                start_type: ServiceStartType::Disabled,
+                delayed_start: false,
+            },
         },
     };
 
@@ -69,11 +70,13 @@ fn verified_change_serializes_the_read_back_state() {
         json!({
             "transaction_id": "tx-1",
             "action_id": "diagtrack-privacy",
-            "service": "DiagTrack",
-            "verified_state": {
-                "run_state": "stopped",
-                "start_type": "disabled",
-                "delayed_start": false
+            "operation": {
+                "kind": "service",
+                "state": {
+                    "run_state": "stopped",
+                    "start_type": "disabled",
+                    "delayed_start": false
+                }
             }
         })
     );

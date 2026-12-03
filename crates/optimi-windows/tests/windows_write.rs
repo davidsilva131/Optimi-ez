@@ -6,7 +6,9 @@ use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::command::{CommandOutcome, Consent, DomainService};
 use optimi_domain::id::{ProfileId, TransactionId};
 use optimi_domain::journal::{FileJournal, JournalKey};
-use optimi_domain::model::{Disposition, Observation, PlatformSupport};
+use optimi_domain::model::{
+    Disposition, Observation, Operation, OperationSnapshot, PlatformSupport,
+};
 use optimi_windows::WindowsSystemAdapter;
 
 const VM_WRITE_GATE: &str = "OPTIMI_VM_WRITE_TEST";
@@ -37,11 +39,16 @@ fn applies_and_restores_diagtrack_with_the_real_domain() {
     let action = preview
         .actions
         .iter()
-        .find(|action| action.service == "DiagTrack")
+        .find(|action| {
+            matches!(
+                &action.operation,
+                Operation::Service { service, .. } if service == "DiagTrack"
+            )
+        })
         .expect("the competitive profile previews a DiagTrack action");
     assert_eq!(
         action.observed,
-        Observation::observed(before),
+        Observation::observed(OperationSnapshot::Service { state: before }),
         "the preview must observe the DiagTrack state the test read"
     );
     assert_eq!(
@@ -50,7 +57,10 @@ fn applies_and_restores_diagtrack_with_the_real_domain() {
         "DiagTrack must start outside the catalog target, found {:?}; reset the VM snapshot",
         action.reason
     );
-    let target = action.target;
+    let target = match &action.operation {
+        Operation::Service { target, .. } => *target,
+        other => panic!("expected a service operation, found {other:?}"),
+    };
     assert_ne!(
         before, target,
         "DiagTrack must start outside the catalog target; reset the VM snapshot"
@@ -64,8 +74,11 @@ fn applies_and_restores_diagtrack_with_the_real_domain() {
     };
     let change = completed(domain.apply(&preview.id, &consent));
     restore_on_exit.arm(change.transaction_id.clone());
-    assert_eq!(change.service, "DiagTrack");
-    assert_eq!(change.verified_state, target);
+    assert_eq!(change.action_id.as_str(), "diagtrack-privacy");
+    assert_eq!(
+        change.operation,
+        OperationSnapshot::Service { state: target }
+    );
     let applied = adapter
         .service_state("DiagTrack")
         .expect("DiagTrack must be readable after apply");
@@ -78,7 +91,10 @@ fn applies_and_restores_diagtrack_with_the_real_domain() {
     let undone = completed(domain.undo(&change.transaction_id));
     restore_on_exit.disarm();
     assert_eq!(undone.transaction_id, change.transaction_id);
-    assert_eq!(undone.verified_state, before);
+    assert_eq!(
+        undone.operation,
+        OperationSnapshot::Service { state: before }
+    );
     let restored = adapter
         .service_state("DiagTrack")
         .expect("DiagTrack must be readable after undo");

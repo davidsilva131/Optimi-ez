@@ -6,11 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Sha256;
 
 use crate::id::{ActionId, TransactionId};
-use crate::model::{Observation, ServiceSnapshot, ServiceState, WindowsIdentity, WindowsVersion};
+use crate::model::{
+    Observation, Operation, OperationSnapshot, ServiceSnapshot, ServiceState, WindowsIdentity,
+    WindowsVersion,
+};
+use crate::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 
 const RECORD_MAC_DOMAIN: &[u8] = b"optimi-journal-record-v1";
 const HASH_LENGTH: usize = 32;
@@ -63,18 +67,220 @@ pub struct ClearedHistory {
     pub retained: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalOperation {
+    Service {
+        service: String,
+        snapshot: ServiceSnapshot,
+        target: ServiceState,
+        observed: Observation<ServiceState>,
+    },
+    Registry {
+        setting: RegistrySettingId,
+        snapshot: RegistrySnapshot,
+        target: RegistryData,
+        observed: Observation<RegistrySnapshot>,
+    },
+}
+
+impl JournalOperation {
+    pub fn operation(&self) -> Operation {
+        match self {
+            Self::Service {
+                service, target, ..
+            } => Operation::Service {
+                service: service.clone(),
+                target: *target,
+            },
+            Self::Registry {
+                setting, target, ..
+            } => Operation::Registry {
+                setting: *setting,
+                target: target.clone(),
+            },
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<OperationSnapshot> {
+        match self {
+            Self::Service { snapshot, .. } => snapshot
+                .state
+                .map(|state| OperationSnapshot::Service { state }),
+            Self::Registry { snapshot, .. } => Some(OperationSnapshot::Registry {
+                snapshot: snapshot.clone(),
+            }),
+        }
+    }
+
+    pub fn observed(&self) -> Observation<OperationSnapshot> {
+        match self {
+            Self::Service { observed, .. } => observed
+                .clone()
+                .map(|state| OperationSnapshot::Service { state }),
+            Self::Registry { observed, .. } => observed
+                .clone()
+                .map(|snapshot| OperationSnapshot::Registry { snapshot }),
+        }
+    }
+
+    pub fn set_observed(&mut self, observed: Observation<OperationSnapshot>) -> bool {
+        match (self, observed) {
+            (Self::Service { observed, .. }, Observation::Observed { value }) => {
+                let OperationSnapshot::Service { state } = value else {
+                    return false;
+                };
+                *observed = Observation::observed(state);
+                true
+            }
+            (Self::Registry { observed, .. }, Observation::Observed { value }) => {
+                let OperationSnapshot::Registry { snapshot } = value else {
+                    return false;
+                };
+                *observed = Observation::observed(snapshot);
+                true
+            }
+            (Self::Service { observed, .. }, Observation::Unavailable { failure }) => {
+                *observed = Observation::unavailable(failure);
+                true
+            }
+            (Self::Registry { observed, .. }, Observation::Unavailable { failure }) => {
+                *observed = Observation::unavailable(failure);
+                true
+            }
+        }
+    }
+
+    pub fn service_snapshot(&self) -> Option<&ServiceSnapshot> {
+        match self {
+            Self::Service { snapshot, .. } => Some(snapshot),
+            Self::Registry { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalRecord {
     pub transaction_id: TransactionId,
     pub action_id: ActionId,
-    pub service: String,
-    pub snapshot: ServiceSnapshot,
-    pub target: ServiceState,
     pub windows_version: WindowsVersion,
     pub interactive_identity: WindowsIdentity,
     pub state: TransactionState,
-    pub observed: Observation<ServiceState>,
+    pub operation: JournalOperation,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceRecordWire {
+    transaction_id: TransactionId,
+    action_id: ActionId,
+    service: String,
+    snapshot: ServiceSnapshot,
+    target: ServiceState,
+    windows_version: WindowsVersion,
+    interactive_identity: WindowsIdentity,
+    state: TransactionState,
+    observed: Observation<ServiceState>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryRecordWire {
+    transaction_id: TransactionId,
+    action_id: ActionId,
+    setting_id: RegistrySettingId,
+    snapshot: RegistrySnapshot,
+    target: RegistryData,
+    windows_version: WindowsVersion,
+    interactive_identity: WindowsIdentity,
+    state: TransactionState,
+    observed: Observation<RegistrySnapshot>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JournalWire {
+    Service(ServiceRecordWire),
+    Registry(RegistryRecordWire),
+}
+
+impl Serialize for JournalRecord {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match &self.operation {
+            JournalOperation::Service {
+                service,
+                snapshot,
+                target,
+                observed,
+            } => ServiceRecordWire {
+                transaction_id: self.transaction_id.clone(),
+                action_id: self.action_id.clone(),
+                service: service.clone(),
+                snapshot: snapshot.clone(),
+                target: *target,
+                windows_version: self.windows_version.clone(),
+                interactive_identity: self.interactive_identity.clone(),
+                state: self.state,
+                observed: observed.clone(),
+            }
+            .serialize(serializer),
+            JournalOperation::Registry {
+                setting,
+                snapshot,
+                target,
+                observed,
+            } => RegistryRecordWire {
+                transaction_id: self.transaction_id.clone(),
+                action_id: self.action_id.clone(),
+                setting_id: *setting,
+                snapshot: snapshot.clone(),
+                target: target.clone(),
+                windows_version: self.windows_version.clone(),
+                interactive_identity: self.interactive_identity.clone(),
+                state: self.state,
+                observed: observed.clone(),
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for JournalRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(match JournalWire::deserialize(deserializer)? {
+            JournalWire::Service(record) => Self {
+                transaction_id: record.transaction_id,
+                action_id: record.action_id,
+                windows_version: record.windows_version,
+                interactive_identity: record.interactive_identity,
+                state: record.state,
+                operation: JournalOperation::Service {
+                    service: record.service,
+                    snapshot: record.snapshot,
+                    target: record.target,
+                    observed: record.observed,
+                },
+            },
+            JournalWire::Registry(record) => Self {
+                transaction_id: record.transaction_id,
+                action_id: record.action_id,
+                windows_version: record.windows_version,
+                interactive_identity: record.interactive_identity,
+                state: record.state,
+                operation: JournalOperation::Registry {
+                    setting: record.setting_id,
+                    snapshot: record.snapshot,
+                    target: record.target,
+                    observed: record.observed,
+                },
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,21 +636,6 @@ mod tests {
         JournalRecord {
             transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
             action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
-            service: "DiagTrack".to_owned(),
-            snapshot: ServiceSnapshot {
-                service: "DiagTrack".to_owned(),
-                existed: true,
-                state: Some(ServiceState {
-                    run_state: ServiceRunState::Running,
-                    start_type: ServiceStartType::Automatic,
-                    delayed_start: true,
-                }),
-            },
-            target: ServiceState {
-                run_state: ServiceRunState::Stopped,
-                start_type: ServiceStartType::Disabled,
-                delayed_start: false,
-            },
             windows_version: WindowsVersion {
                 major: 10,
                 minor: 0,
@@ -456,11 +647,28 @@ mod tests {
                 domain: None,
             },
             state: TransactionState::Applying,
-            observed: Observation::observed(ServiceState {
-                run_state: ServiceRunState::Running,
-                start_type: ServiceStartType::Automatic,
-                delayed_start: true,
-            }),
+            operation: JournalOperation::Service {
+                service: "DiagTrack".to_owned(),
+                snapshot: ServiceSnapshot {
+                    service: "DiagTrack".to_owned(),
+                    existed: true,
+                    state: Some(ServiceState {
+                        run_state: ServiceRunState::Running,
+                        start_type: ServiceStartType::Automatic,
+                        delayed_start: true,
+                    }),
+                },
+                target: ServiceState {
+                    run_state: ServiceRunState::Stopped,
+                    start_type: ServiceStartType::Disabled,
+                    delayed_start: false,
+                },
+                observed: Observation::observed(ServiceState {
+                    run_state: ServiceRunState::Running,
+                    start_type: ServiceStartType::Automatic,
+                    delayed_start: true,
+                }),
+            },
         }
     }
 
@@ -512,6 +720,77 @@ mod tests {
         let records = journal.records().expect("journal reads");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].state, TransactionState::Restoring);
+    }
+
+    #[test]
+    fn registry_records_round_trip_exact_native_bytes() {
+        let record = JournalRecord {
+            transaction_id: TransactionId::parse("tx-2").expect("transaction id is valid"),
+            action_id: ActionId::parse("registry-fixture").expect("action id is valid"),
+            windows_version: WindowsVersion {
+                major: 10,
+                minor: 0,
+                build: 22631,
+                product_type: WindowsProductType::Workstation,
+            },
+            interactive_identity: WindowsIdentity {
+                account: "player".to_owned(),
+                domain: None,
+            },
+            state: TransactionState::Verified,
+            operation: JournalOperation::Registry {
+                setting: RegistrySettingId::ProvisionalDwordFixture,
+                snapshot: RegistrySnapshot::present(RegistryData {
+                    value_type: crate::registry::RegistryValueType::Binary,
+                    bytes: vec![0x00, 0xff, 0x10, 0x00, 0x7f],
+                }),
+                target: RegistryData::dword(0),
+                observed: Observation::observed(RegistrySnapshot::present(RegistryData::dword(0))),
+            },
+        };
+
+        let encoded = serde_json::to_string(&record).expect("registry record serializes");
+        let decoded: JournalRecord =
+            serde_json::from_str(&encoded).expect("registry record deserializes");
+
+        assert_eq!(decoded, record);
+        assert!(encoded.contains("\"setting_id\":\"provisional-dword-fixture\""));
+        assert!(!encoded.contains("\"service\":"));
+    }
+
+    #[test]
+    fn file_journal_persists_registry_records_with_exact_bytes() {
+        let path = temporary_path();
+        let journal = FileJournal::new(&path, key());
+        let record = JournalRecord {
+            transaction_id: TransactionId::parse("tx-3").expect("transaction id is valid"),
+            action_id: ActionId::parse("registry-fixture").expect("action id is valid"),
+            windows_version: WindowsVersion {
+                major: 10,
+                minor: 0,
+                build: 22631,
+                product_type: WindowsProductType::Workstation,
+            },
+            interactive_identity: WindowsIdentity {
+                account: "player".to_owned(),
+                domain: None,
+            },
+            state: TransactionState::Applying,
+            operation: JournalOperation::Registry {
+                setting: RegistrySettingId::ProvisionalDwordFixture,
+                snapshot: RegistrySnapshot::Absent,
+                target: RegistryData::dword(1),
+                observed: Observation::observed(RegistrySnapshot::Absent),
+            },
+        };
+        journal.append(record.clone()).expect("record appends");
+
+        let reloaded = FileJournal::new(&path, key())
+            .records()
+            .expect("signed registry record verifies");
+
+        assert_eq!(reloaded, vec![record]);
+        std::fs::remove_file(path).expect("temporary journal is removed");
     }
 
     #[test]

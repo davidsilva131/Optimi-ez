@@ -139,7 +139,11 @@ fn apply_reviewed_previews_over_the_worker_and_applies_the_worker_preview() {
 fn apply_does_not_send_an_apply_when_the_worker_preview_changed() {
     let reviewed = support::preview("preview-1");
     let mut changed = support::preview("preview-9");
-    changed.actions[0].observed = optimi_domain::model::Observation::observed(support::target());
+    changed.actions[0].observed = optimi_domain::model::Observation::observed(
+        optimi_domain::model::OperationSnapshot::Service {
+            state: support::target(),
+        },
+    );
     let transport = FakeTransport::new(Ok(())).with_reply(support::response_frame(
         ResponseBody::Preview(CommandOutcome::Completed(changed)),
         1,

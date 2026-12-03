@@ -38,3 +38,7 @@ Store custom profiles in the current user's application data directory. A custom
 - Printer enumeration failure is a fail-closed applicability result, not a permission to write.
 - Built-in catalog changes ship with a reviewed release. Custom profile files and exports cannot add operations.
 - Domain tests use the in-memory system adapter. Tests of real registry and printer adapters run only in a disposable Windows 11 VM.
+
+## Implementation note for S3.1
+
+The closed registry mechanism currently defines one provisional setting ID, `provisional-dword-fixture`, mapped to `HKCU\Software\Optimi-ez\SettingsFixture`, value `ProvisionalValue`, type `REG_DWORD`. It is a project-owned fixture, not a Windows setting claim, and it exists so the snapshot, journal, apply, and undo paths can be exercised without publishing unverified Microsoft paths. The reviewed Game DVR and Windows Search mappings arrive with the versioned catalog in #43; no other registry ID is accepted by the domain.
