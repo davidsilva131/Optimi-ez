@@ -126,14 +126,59 @@ pub struct RestoreReport {
     pub blocked: Vec<RestoreObstacle>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreFieldStatus {
+    Matches,
+    Differs,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreFieldDiff<T> {
+    pub status: RestoreFieldStatus,
+    pub snapshot: T,
+    pub observed: Option<T>,
+}
+
+impl<T: PartialEq> RestoreFieldDiff<T> {
+    fn compared(snapshot: T, observed: T) -> Self {
+        let status = if snapshot == observed {
+            RestoreFieldStatus::Matches
+        } else {
+            RestoreFieldStatus::Differs
+        };
+        Self {
+            status,
+            snapshot,
+            observed: Some(observed),
+        }
+    }
+
+    fn unavailable(snapshot: T) -> Self {
+        Self {
+            status: RestoreFieldStatus::Unavailable,
+            snapshot,
+            observed: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreDiff {
+    pub existence: RestoreFieldDiff<bool>,
+    pub start_type: RestoreFieldDiff<ServiceStartType>,
+    pub run_state: RestoreFieldDiff<ServiceRunState>,
+    pub delayed_start: Option<RestoreFieldDiff<bool>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestorePlan {
     pub transaction_id: TransactionId,
     pub service: String,
     pub recorded_windows: WindowsVersion,
     pub current_windows: WindowsVersion,
-    pub snapshot: ServiceState,
-    pub observed: Observation<ServiceState>,
+    pub diff: RestoreDiff,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -686,14 +731,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
         if let Err(refusal) = self.check_anti_cheat() {
             return CommandOutcome::Refused(refusal);
         }
-        let current = match self.adapter.service_state(&record.service) {
-            Ok(state) => state,
-            Err(_) => {
-                return CommandOutcome::Refused(Refusal::RestoreStateUnavailable {
-                    transaction_id: transaction_id.to_string(),
-                });
-            }
-        };
+        let observed = self.adapter.service_state(&record.service);
         if windows_version.build != record.windows_version.build {
             let confirmed = matches!(
                 build_change,
@@ -708,12 +746,16 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                         service: record.service.clone(),
                         recorded_windows: record.windows_version.clone(),
                         current_windows: windows_version,
-                        snapshot: snapshot_state,
-                        observed: Observation::observed(current),
+                        diff: restore_diff(&record, snapshot_state, observed),
                     },
                 });
             }
         }
+        let Ok(current) = observed else {
+            return CommandOutcome::Refused(Refusal::RestoreStateUnavailable {
+                transaction_id: transaction_id.to_string(),
+            });
+        };
         let change = VerifiedChange {
             transaction_id: record.transaction_id.clone(),
             action_id: record.action_id.clone(),
@@ -943,6 +985,42 @@ fn restoration(record: &JournalRecord, current: ServiceState) -> Restoration {
         }
         _ => Restoration::Conflict,
     }
+}
+
+fn restore_diff(
+    record: &JournalRecord,
+    snapshot: ServiceState,
+    observed: Result<ServiceState, ReadFailure>,
+) -> RestoreDiff {
+    match observed {
+        Ok(current) => RestoreDiff {
+            existence: RestoreFieldDiff::compared(record.snapshot.existed, true),
+            start_type: RestoreFieldDiff::compared(snapshot.start_type, current.start_type),
+            run_state: RestoreFieldDiff::compared(snapshot.run_state, current.run_state),
+            delayed_start: delayed_start_diff(snapshot, Some(current)),
+        },
+        Err(_) => RestoreDiff {
+            existence: RestoreFieldDiff::unavailable(record.snapshot.existed),
+            start_type: RestoreFieldDiff::unavailable(snapshot.start_type),
+            run_state: RestoreFieldDiff::unavailable(snapshot.run_state),
+            delayed_start: delayed_start_diff(snapshot, None),
+        },
+    }
+}
+
+fn delayed_start_diff(
+    snapshot: ServiceState,
+    observed: Option<ServiceState>,
+) -> Option<RestoreFieldDiff<bool>> {
+    if snapshot.start_type != ServiceStartType::Automatic {
+        return None;
+    }
+    Some(match observed {
+        Some(current) if current.start_type == ServiceStartType::Automatic => {
+            RestoreFieldDiff::compared(snapshot.delayed_start, current.delayed_start)
+        }
+        _ => RestoreFieldDiff::unavailable(snapshot.delayed_start),
+    })
 }
 
 fn recovery_status(records: &[JournalRecord]) -> RecoveryStatus {

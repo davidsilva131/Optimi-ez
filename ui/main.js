@@ -180,13 +180,60 @@
   }
 
   function buildChangeText(plan) {
-    return t("status.windowsBuildChanged", {
-      service: plan.service,
-      recordedBuild: plan.recorded_windows.build,
-      currentBuild: plan.current_windows.build,
-      snapshot: serviceText(plan.snapshot),
-      current: observationText(plan.observed, serviceText)
+    const diff = plan.diff;
+    const lines = [
+      t("status.windowsBuildChanged", {
+        recordedBuild: plan.recorded_windows.build,
+        currentBuild: plan.current_windows.build
+      }),
+      restoreFieldText(t("restore.field.existence"), diff.existence, existenceText),
+      restoreFieldText(t("restore.field.run_state"), diff.run_state, (value) =>
+        t("run_state." + value)
+      ),
+      restoreFieldText(t("restore.field.start_type"), diff.start_type, (value) =>
+        t("start_type." + value)
+      )
+    ];
+    if (diff.delayed_start) {
+      lines.push(
+        restoreFieldText(
+          t("restore.field.delayed_start"),
+          diff.delayed_start,
+          delayedStartText
+        )
+      );
+    }
+    if (hasUnverifiedFields(diff)) {
+      lines.push(t("restore.unverifiedHint"));
+    }
+    return lines.join("\n");
+  }
+
+  function restoreFieldText(label, field, format) {
+    const snapshot = format(field.snapshot);
+    if (field.status === "unavailable") {
+      return t("restore.line.unavailable", { field: label, snapshot });
+    }
+    return t("restore.line.compared", {
+      field: label,
+      snapshot,
+      observed: format(field.observed),
+      status: t("restore.status." + field.status)
     });
+  }
+
+  function hasUnverifiedFields(diff) {
+    return [diff.existence, diff.start_type, diff.run_state, diff.delayed_start].some(
+      (field) => field && field.status === "unavailable"
+    );
+  }
+
+  function existenceText(value) {
+    return t(value ? "restore.value.present" : "restore.value.absent");
+  }
+
+  function delayedStartText(value) {
+    return t(value ? "restore.value.delayed" : "restore.value.immediate");
   }
 
   function refusalText(refusal) {
