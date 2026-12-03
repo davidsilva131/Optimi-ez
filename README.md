@@ -1,67 +1,73 @@
 # Optimi-ez
 
-Optimizador de Windows para juegos, escrito en Rust.
+A transparent, reversible Windows optimizer for gaming, written in Rust.
 
-> **Estado: primera escritura verificada.** La aplicación puede aplicar una única acción de servicio aprobada (DiagTrack como decisión de privacidad), comprobarla por lectura y deshacerla. El adaptador real de escritura todavía no se ha ejercitado en una VM desechable; no la uses como optimizador general ni para cambiar servicios en tu equipo.
+[Read this in Spanish → README.es.md](README.es.md)
 
-## Objetivo
+> **Status: one verified write path.** The app applies and undoes a single approved service action — DiagTrack, treated as a privacy decision — with an exact snapshot, read-back verification and recovery for interrupted transactions. The real write adapter has been exercised in a disposable Windows 11 VM through the harness. Do not use it as a general-purpose optimizer or to change services on a machine you care about.
 
-Crear perfiles por juego que identifiquen los servicios de Windows con evidencia de que afectan negativamente la experiencia gamer y permitan deshabilitarlos de forma transparente, segura y reversible. Que un servicio esté activo no significa por sí solo que perjudique el rendimiento: cada recomendación deberá explicar su evidencia y validarse con mediciones.
+## Objective
 
-## Principios de seguridad
+Build per-game profiles that identify Windows services with evidence that they harm the gaming experience, and make them possible to disable transparently, safely and reversibly. A service being active does not by itself mean it hurts performance: every recommendation must explain its evidence and be validated with measurements.
 
-- Mostrar cada cambio propuesto, sus posibles efectos y riesgos; pedir confirmación explícita antes de aplicarlo.
-- No desactivar servicios críticos ni protecciones de seguridad.
-- Guardar el estado original y ofrecer una forma comprobable de restaurarlo antes de habilitar cambios.
-- No hacer cambios ocultos ni automáticos en segundo plano.
-- Evitar promesas de mejora sin mediciones reproducibles.
+## Safety principles
 
-## Estado
+- Show every proposed change, its possible effects and risks, and ask for explicit confirmation before applying it.
+- Do not disable critical services or security protections.
+- Store the original state and provide a verifiable way to restore it before enabling changes.
+- Make no hidden or automatic background changes.
+- Avoid promises of improvement without reproducible measurements.
 
-La aplicación Tauri 2 lee el estado real del servicio DiagTrack, el plan de energía activo, la versión de Windows y la cuenta interactiva. La vista previa es de solo lectura e indica cuándo un valor no está disponible.
+## Status
 
-La primera escritura verificada ya está implementada en el dominio:
+Optimi-ez is a Tauri 2 application built with Rust 1.100 and the MSVC toolchain on Windows. It reads the real state of the DiagTrack service, the active power plan, the Windows version and the interactive account. The preview is read-only and marks any value it cannot read.
 
-- Antes de cualquier efecto externo se guarda una instantánea exacta del servicio (existencia, tipo de inicio y estado de ejecución) y una entrada de diario duradera.
-- Aplicar exige un consentimiento ligado a una vista previa vigente; una vista previa obsoleta o un estado que cambió se rechazan.
-- Solo hay una escritura en curso a la vez, incluso entre procesos distintos: un bloqueo exclusivo del sistema operativo cubre la reserva del identificador, el efecto y el registro en el diario.
-- La plataforma y el anti-cheat se vuelven a comprobar en el límite de escritura. Una consulta fallida bloquea el cambio.
-- El éxito solo se informa después de releer el estado real. Un fallo de escritura, de diario o de verificación termina en `recovery_required`, nunca en éxito verificado.
-- La instantánea conserva el tipo de inicio retrasado de los servicios automáticos y lo restaura con la misma API de configuración.
-- Deshacer relee el estado actual antes de escribir: si ya coincide con la instantánea solo verifica; solo escribe cuando el estado completo es exactamente la instantánea, el objetivo o el último estado observado de esa transacción. Cualquier otra combinación se rechaza como conflicto y nunca se sobrescribe.
-- Si la compilación de Windows cambió desde que se registró la transacción, deshacer no escribe: devuelve el diff entre la instantánea y el estado actual y entre la compilación registrada y la actual, y exige una confirmación explícita ligada a la compilación vigente.
-- Mientras exista una transacción en recuperación no se puede deshacer otra transacción ya verificada.
+The first verified write path is implemented in the domain:
 
-El panel de recuperación expone las transacciones pendientes del diario, con el servicio y la instantánea a la que volverían, y permite restaurarlas una a una incluso después de reiniciar. Las escrituras nuevas siguen bloqueadas hasta que no queda ninguna pendiente. Una transacción que ya no se puede restaurar, por ejemplo porque el servicio desapareció, se puede abandonar de forma explícita: la interfaz pide confirmación con una advertencia y el diario conserva la decisión sin restaurar nada. `restore_all` aplica la misma ruta a todas las pendientes, enumera las que no puede restaurar en lugar de detenerse en la primera y devuelve las demás restauradas.
+- Before any external effect, it stores an exact snapshot of the service (existence, start type and run state) and a durable journal entry.
+- Applying requires consent tied to a current preview; a stale preview or changed state is rejected.
+- Only one write runs at a time, even across processes: an exclusive operating-system lock covers the ID reservation, the effect and the journal record.
+- Platform and anti-cheat checks run again at the write boundary; a failed read blocks the change.
+- Success is reported only after re-reading real state. A write, journal or verification failure ends in `recovery_required`, never in verified success.
+- The snapshot keeps the delayed start type of automatic services and restores it through the same configuration API.
+- Undo re-reads current state before writing: if it already matches the snapshot, it only verifies; it writes only when the full state is exactly the snapshot, the target or the last state observed for that transaction. Any other combination is rejected as a conflict and never overwritten.
+- If the Windows build changed since the transaction was recorded, undo does not write: it returns the diff between the snapshot and current state and between the recorded and current builds, and requires explicit confirmation tied to the current build.
+- While a transaction is in recovery, no other verified transaction can be undone.
 
-La aplicación no promete FPS, latencia ni mejoras porcentuales. No la uses todavía para cambiar servicios en un equipo que no sea una VM de prueba.
+The recovery panel lists the journal's pending transactions with the service and the snapshot they would return to, and restores them one at a time, including after a restart. New writes remain blocked until none are pending. A transaction that can no longer be restored — for example, because the service disappeared — can be abandoned explicitly: the interface asks for confirmation with a warning, and the journal keeps the decision without restoring anything. `restore_all` follows the same path for every pending transaction, lists the ones it cannot restore instead of stopping at the first, and returns the rest as restored.
 
-## Interfaz
+The interface runs as `asInvoker`. When a change is applied, Windows prompts for UAC and hands the approved command to `optimi-worker.exe`, which runs with `requireAdministrator`, validates the request and carries it out. The worker serves a pipe with a protected DACL and admits a peer only after checking its image, creation time and token SID. Machine journal records are authenticated with HMAC-SHA256 using a key stored in `HKLM` that the unprivileged user cannot read. One worker serves the app session and exits when the app disconnects or after ten minutes idle.
 
-La interfaz se sirve como archivos estáticos y usa Tailwind CSS solo en desarrollo. Requiere Node.js 20 o superior (`@tailwindcss/oxide`). Para contribuir:
+The catalog is closed and contains no irreversible actions. The application makes no FPS, latency or percentage claims. Do not use it yet to change services on anything other than a test VM.
+
+Design decisions are recorded in [ADR-0001](docs/adr/0001-reversibilidad-estricta-journal-y-verificacion.md), [ADR-0002](docs/adr/0002-catalogo-cerrado-sin-acciones-irreversibles.md), [ADR-0003](docs/adr/0003-ui-sin-privilegios-con-worker-elevado.md), [ADR-0004](docs/adr/0004-journal-de-maquina-y-entrega-confiable-al-worker.md) and [ADR-0005](docs/adr/0005-integridad-del-journal-y-clave-de-maquina.md); domain vocabulary lives in [CONTEXT.md](CONTEXT.md) and agent notes in [docs/agents/domain.md](docs/agents/domain.md).
+
+## Interface
+
+The interface is served as static files and uses Tailwind CSS v4 without a bundler: `ui/app.css` is the source, `ui/styles.css` is generated and committed, and `src-tauri/tauri.conf.json` runs `npm run css:build` as `beforeBuildCommand`. It requires Node.js 20 or newer (`@tailwindcss/oxide`). To set up:
 
 ```bash
 npm install
 npm run css:build
 ```
 
-`ui/styles.css` se genera desde `ui/app.css`; no lo edites a mano. `npm run css:watch` lo regenera al guardar.
+`npm run css:watch` rebuilds on save. `npm run css:check` regenerates the CSS into a temporary file and exits non-zero when `ui/styles.css` is out of date with `ui/app.css` and the interface sources; run it after editing `ui/app.css`, `ui/index.html` or `ui/main.js`. It stays out of `npm test` so the interface tests only need Node.js.
 
-`npm run css:check` regenera el CSS en un archivo temporal y termina con código distinto de cero si `ui/styles.css` no coincide con `ui/app.css` y las fuentes de la interfaz. Úsalo tras cambiar `ui/app.css`, `ui/index.html` o `ui/main.js`; queda fuera de `npm test` para que las pruebas de la interfaz solo necesiten Node.js.
+`tauri dev` does not run `beforeBuildCommand`, and this repository does not set `beforeDevCommand`: during development, run `npm run css:watch` alongside `tauri dev` so `ui/styles.css` follows `ui/app.css`. The interface ships in English and Spanish, with a language switch.
 
-`tauri dev` no ejecuta `beforeBuildCommand`, y este repositorio no configura `beforeDevCommand`: durante el desarrollo, corre `npm run css:watch` en paralelo a `tauri dev` para que `ui/styles.css` siga a `ui/app.css`.
+The Rust workspace is split by responsibility: `crates/optimi-domain` (domain and journal), `crates/optimi-windows` (the real Windows adapter), `crates/optimi-ipc` (pipe protocol and client), `crates/optimi-worker` (the elevated process), `src-tauri` (the app) and `ui/` (the static interface).
 
-## Pruebas
+## Tests
 
-La interfaz usa el runner integrado de Node.js. Las dependencias npm solo se usan para generar el CSS:
+The interface uses Node.js's built-in test runner. The npm dependencies are only needed to build the CSS:
 
 ```bash
 npm test
 ```
 
-El comando ejecuta `ui/main.test.mjs` con `node --test`.
+The command runs `ui/main.test.mjs` with `node --test` and covers 26 tests.
 
-El dominio y el adaptador se prueban con Cargo:
+The domain and adapters are tested with Cargo:
 
 ```bash
 cargo test
@@ -69,27 +75,27 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-Las pruebas de escritura del dominio usan un adaptador falso en memoria. Las pruebas del adaptador real están marcadas para ejecutarse solo en una VM desechable de Windows 11. La prueba de escritura aplica y deshace DiagTrack, exige una shell elevada y no corre sin el cerrojo explícito:
+`cargo test` runs 187 tests; 2 are ignored because they only run in the disposable VM. Domain write tests use an in-memory fake adapter. The real adapter's write test applies and undoes DiagTrack, requires an elevated shell and does not run without the explicit gate:
 
 ```bash
 OPTIMI_VM_WRITE_TEST=1 cargo test -p optimi-windows --test windows_write -- --ignored
 ```
 
-## Arnés de VM
+## VM harness
 
-El arnés en PowerShell para Windows compila el binario con `-C target-feature=+crt-static` y guarda el build, la identidad del guest, el snapshot, la salida y el código de salida en `C:/Users/david/VMs/runs/`. Los archivos de prueba del guest van a `C:\vmtest\<run-id>`, no a `%TEMP%`, para que sus rutas no dependan de nombres de usuario con espacios.
+The PowerShell harness builds the binary with `-C target-feature=+crt-static` and records the build, guest identity, snapshot, output and exit code as JSON under `C:/Users/david/VMs/runs/`. Guest test files go to `C:\vmtest\<run-id>`, not `%TEMP%`, so their paths do not depend on user names with spaces.
 
-El uso rutinario, desde la raíz del repo, ejecuta `windows_read`:
+The routine run, from the repository root, executes `windows_read`:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-vm-harness.ps1
 ```
 
-`-h` muestra la ayuda y `--dry-run` imprime el plan sin acceder a la VM ni escribir archivos. La instantánea actual (nombre y UUID) debe coincidir con `--snapshot` (por defecto, `after-ac6`); si no coincide, el arnés aborta antes de detener o restaurar la VM. Cuando coincide, restaura y verifica el snapshot antes y después de la prueba. `-Force` permite continuar ante una discrepancia y restablece e inicia la VM desde el snapshot pedido antes de la prueba.
+`-h` shows help and `--dry-run` prints the plan without touching the VM or writing files. The current snapshot (name and UUID) must match `--snapshot` (default `after-ac6`); otherwise the harness aborts before stopping or restoring the VM. When it matches, the harness restores and verifies the snapshot before and after the test. `-Force` continues despite a mismatch and restores and starts the VM from the requested snapshot before the test.
 
-`--test windows_write` sin los dos opt-ins —`-AllowWrite` y la variable del host `OPTIMI_VM_WRITE_TEST=1`— se ejecuta sin esa variable en el guest. La prueba se niega antes de tocar DiagTrack; el JSON registra `mode: non_destructive` y el proceso termina con el código de rechazo de la prueba. `-AllowWrite` por sí solo o la variable del host por sí sola no habilitan escrituras.
+`--test windows_write` without both opt-ins — `-AllowWrite` and the host variable `OPTIMI_VM_WRITE_TEST=1` — runs without that variable in the guest. The test refuses before touching DiagTrack; the JSON records `mode: non_destructive` and the process exits with the test's refusal code. `-AllowWrite` alone or the host variable alone does not enable writes.
 
-Para habilitar deliberadamente la prueba destructiva, solo en una VM desechable:
+To deliberately enable the destructive test, only in a disposable VM:
 
 ```powershell
 $env:OPTIMI_VM_WRITE_TEST = '1'
@@ -97,8 +103,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-vm-harness.p
 Remove-Item Env:OPTIMI_VM_WRITE_TEST
 ```
 
-Esta combinación pasa el valor del host al guest sin modificarlo; la prueba aplica y deshace DiagTrack. El proceso del guest también debe tener integridad alta.
+This combination passes the host value to the guest unchanged; the test applies and undoes DiagTrack. The guest process must also run at high integrity.
 
-## Licencia
+## License
 
-Este proyecto se distribuye bajo la licencia [MIT](LICENSE).
+This project is distributed under the [MIT](LICENSE) license.
