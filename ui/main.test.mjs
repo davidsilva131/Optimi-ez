@@ -213,6 +213,80 @@ function overviewFixture(overrides = {}) {
   };
 }
 
+function applicableActionFixture(overrides = {}) {
+  return {
+    action_id: "diagtrack-privacy",
+    risk: "low",
+    evidence: evidenceFixture("Disabling DiagTrack is a privacy choice."),
+    operation: {
+      kind: "service",
+      service: "DiagTrack",
+      target: { run_state: "stopped", start_type: "disabled", delayed_start: false }
+    },
+    observed: {
+      state: "observed",
+      value: {
+        kind: "service",
+        state: { run_state: "running", start_type: "automatic", delayed_start: true }
+      }
+    },
+    disposition: "applicable",
+    reason: "target_differs",
+    ...overrides
+  };
+}
+
+function targetServiceActionFixture() {
+  return applicableActionFixture({
+    observed: {
+      state: "observed",
+      value: {
+        kind: "service",
+        state: { run_state: "stopped", start_type: "disabled", delayed_start: false }
+      }
+    },
+    disposition: "no_op",
+    reason: "already_at_target"
+  });
+}
+
+function gameDvrActionFixture(overrides = {}) {
+  return {
+    action_id: "game-dvr-background-recording",
+    risk: "low",
+    evidence: evidenceFixture("Sets HistoricalCaptureEnabled to 0."),
+    operation: {
+      kind: "registry",
+      setting: "game-dvr-historical-capture",
+      target: { value_type: "dword", bytes: [0, 0, 0, 0] }
+    },
+    observed: {
+      state: "observed",
+      value: {
+        kind: "registry",
+        snapshot: { state: "present", value: { value_type: "dword", bytes: [1, 0, 0, 0] } }
+      }
+    },
+    disposition: "applicable",
+    reason: "target_differs",
+    ...overrides
+  };
+}
+
+function targetGameDvrActionFixture() {
+  return gameDvrActionFixture({
+    observed: {
+      state: "observed",
+      value: {
+        kind: "registry",
+        snapshot: { state: "present", value: { value_type: "dword", bytes: [0, 0, 0, 0] } }
+      }
+    },
+    disposition: "no_op",
+    reason: "already_at_target"
+  });
+}
+
 function previewFixture(overrides = {}) {
   return {
     id: "preview-1",
@@ -225,9 +299,25 @@ function previewFixture(overrides = {}) {
     },
     interactive_identity: { state: "observed", value: { account: "david", domain: null } },
     active_power_plan: { state: "unavailable", failure: { kind: "access_denied" } },
-    actions: [],
+    actions: [applicableActionFixture()],
     ...overrides
   };
+}
+
+function actionCard(harness, actionId) {
+  return findAll(
+    harness.elements.get("action-list"),
+    (element) =>
+      element.tagName === "article" &&
+      findAll(element, (child) => child.textContent === actionId).length > 0
+  )[0];
+}
+
+function actionApplyButton(harness, actionId) {
+  const card = actionCard(harness, actionId);
+  return card
+    ? findAll(card, (element) => element.tagName === "button")[0]
+    : undefined;
 }
 
 function verifiedChange(overrides = {}) {
@@ -325,7 +415,7 @@ test("apply stays disabled when writes are not permitted", async () => {
   harness.elements.get("apply").click();
   await settle();
   assert.equal(
-    harness.calls.filter((call) => call.command === "apply_preview").length,
+    harness.calls.filter((call) => call.command === "apply_preview_action").length,
     0
   );
   assert.equal(harness.elements.get("status").textContent, "Preview generated from the live system.");
@@ -360,7 +450,7 @@ test("a completed apply reports the verified state and offers undo", async () =>
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: completed(verifiedChange())
+    apply_preview_action: completed(verifiedChange())
   });
   harness.elements.get("apply").click();
   await settle();
@@ -373,9 +463,14 @@ test("a completed apply reports the verified state and offers undo", async () =>
     "DiagTrack is verified at Stopped / Disabled. Transaction tx-9."
   );
   assert.equal(harness.elements.get("undo").disabled, false);
-  const applyCall = harness.calls.find((call) => call.command === "apply_preview");
-  assert.deepEqual(Object.keys(applyCall.args).sort(), ["consentPreviewId", "previewId"]);
+  const applyCall = harness.calls.find((call) => call.command === "apply_preview_action");
+  assert.deepEqual(Object.keys(applyCall.args).sort(), [
+    "actionId",
+    "consentPreviewId",
+    "previewId"
+  ]);
   assert.equal(applyCall.args.previewId, "preview-1");
+  assert.equal(applyCall.args.actionId, "diagtrack-privacy");
   assert.equal(applyCall.args.consentPreviewId, "preview-1");
   harness.switchLanguage("es");
   assert.equal(
@@ -385,11 +480,131 @@ test("a completed apply reports the verified state and offers undo", async () =>
   assert.doesNotMatch(harness.elements.get("status").textContent, /falló|failed/i);
 });
 
+test("the global apply is unavailable when a preview has several applicable actions", async () => {
+  const harness = await createHarness({
+    preview_profile: completed(
+      previewFixture({ actions: [applicableActionFixture(), gameDvrActionFixture()] })
+    ),
+    recovery_status: completed(recoveryStatus({ writesPermitted: true }))
+  });
+
+  assert.equal(harness.elements.get("apply").disabled, true);
+  assert.equal(harness.elements.get("apply").hidden, true);
+  assert.equal(actionApplyButton(harness, "diagtrack-privacy").disabled, false);
+  assert.equal(actionApplyButton(harness, "game-dvr-background-recording").disabled, false);
+  harness.elements.get("apply").click();
+  await settle();
+  assert.equal(
+    harness.calls.filter((call) => call.command === "apply_preview_action").length,
+    0
+  );
+  harness.switchLanguage("es");
+  assert.equal(actionApplyButton(harness, "diagtrack-privacy").textContent, "Aplicar y verificar");
+});
+
+test("each action in a multi action preview applies with its own consent and transaction", async () => {
+  let previewReads = 0;
+  const previews = [
+    previewFixture({ id: "preview-1", actions: [applicableActionFixture(), gameDvrActionFixture()] }),
+    previewFixture({
+      id: "preview-2",
+      actions: [targetServiceActionFixture(), gameDvrActionFixture()]
+    }),
+    previewFixture({
+      id: "preview-3",
+      actions: [targetServiceActionFixture(), targetGameDvrActionFixture()]
+    })
+  ];
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: () =>
+      completed(previews[Math.min(previewReads++, previews.length - 1)]),
+    recovery_status: completed(recoveryStatus({ writesPermitted: true })),
+    apply_preview_action: (args) => {
+      if (args.actionId === "diagtrack-privacy") {
+        return completed({
+          transaction_id: "tx-1",
+          action_id: "diagtrack-privacy",
+          operation: {
+            kind: "service",
+            state: { run_state: "stopped", start_type: "disabled", delayed_start: false }
+          }
+        });
+      }
+      return completed({
+        transaction_id: "tx-2",
+        action_id: "game-dvr-background-recording",
+        operation: {
+          kind: "registry",
+          snapshot: { state: "present", value: { value_type: "dword", bytes: [0, 0, 0, 0] } }
+        }
+      });
+    },
+    undo_transaction: (args) =>
+      completed(verifiedChange({ transaction_id: args.transactionId }))
+  });
+
+  assert.equal(harness.elements.get("apply").disabled, true);
+
+  actionApplyButton(harness, "diagtrack-privacy").click();
+  await settle();
+
+  const firstApply = harness.calls.find((call) => call.command === "apply_preview_action");
+  assert.equal(firstApply.args.previewId, "preview-1");
+  assert.equal(firstApply.args.actionId, "diagtrack-privacy");
+  assert.equal(firstApply.args.consentPreviewId, "preview-1");
+  assert.equal(
+    harness.elements.get("status").textContent,
+    "Applied and verified: DiagTrack diagnostics (privacy) is now Stopped / Disabled. Transaction tx-1."
+  );
+  assert.equal(
+    harness.elements.get("change-summary").textContent,
+    "DiagTrack diagnostics (privacy) is verified at Stopped / Disabled. Transaction tx-1."
+  );
+  assert.equal(harness.elements.get("undo").disabled, false);
+  assert.equal(previewReads, 2);
+
+  const secondButton = actionApplyButton(harness, "game-dvr-background-recording");
+  assert.ok(secondButton, "the second action stays pending after the first transaction");
+  assert.equal(secondButton.disabled, false);
+  secondButton.click();
+  await settle();
+
+  const applies = harness.calls.filter((call) => call.command === "apply_preview_action");
+  assert.equal(applies.length, 2);
+  assert.equal(applies[1].args.previewId, "preview-2");
+  assert.equal(applies[1].args.actionId, "game-dvr-background-recording");
+  assert.equal(applies[1].args.consentPreviewId, "preview-2");
+  assert.equal(
+    harness.elements.get("status").textContent,
+    "Applied and verified: Game DVR background recording is now DWORD 0. Transaction tx-2."
+  );
+  assert.equal(
+    harness.elements.get("change-summary").textContent,
+    "Game DVR background recording is verified at DWORD 0. Transaction tx-2."
+  );
+  assert.match(applies[1].args.consentPreviewId, /^preview-2$/);
+
+  harness.elements.get("undo").click();
+  await settle();
+
+  const undoCall = harness.calls.find((call) => call.command === "undo_transaction");
+  assert.equal(undoCall.args.transactionId, "tx-2");
+  assert.equal(
+    harness.calls.filter(
+      (call) =>
+        call.command === "undo_transaction" && call.args.transactionId === "tx-1"
+    ).length,
+    0
+  );
+  assert.equal(harness.elements.get("undo").disabled, true);
+});
+
 test("undo reports the restored state and clears the change", async () => {
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: completed(verifiedChange()),
+    apply_preview_action: completed(verifiedChange()),
     undo_transaction: completed(
       verifiedChange({
         verified_state: { run_state: "running", start_type: "automatic" }
@@ -434,7 +649,7 @@ test("undo stays disabled while another transaction is pending recovery", async 
             })
       );
     },
-    apply_preview: completed(verifiedChange())
+    apply_preview_action: completed(verifiedChange())
   });
   assert.equal(harness.elements.get("undo").disabled, true);
 
@@ -455,7 +670,7 @@ test("recovery_required is its own state in both languages", async () => {
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: recoveryRequired(
+    apply_preview_action: recoveryRequired(
       recoveryStatus({ pending: ["transaction-7"], writesPermitted: false })
     )
   });
@@ -591,7 +806,7 @@ test("a write refusal is reported as a refusal, not a read failure", async () =>
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: refused({ reason: "preview_not_current", preview_id: "preview-1" })
+    apply_preview_action: refused({ reason: "preview_not_current", preview_id: "preview-1" })
   });
   harness.elements.get("apply").click();
   await settle();
@@ -611,7 +826,7 @@ test("a gate refusal names the failed gate", async () => {
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: refused({ reason: "gate_read_failed", gate: "anti_cheat" })
+    apply_preview_action: refused({ reason: "gate_read_failed", gate: "anti_cheat" })
   });
   harness.elements.get("apply").click();
   await settle();
@@ -625,7 +840,7 @@ test("a command failure is reported as a failure, not verified success", async (
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: failed("journal_write")
+    apply_preview_action: failed("journal_write")
   });
   harness.elements.get("apply").click();
   await settle();
@@ -641,7 +856,7 @@ test("an apply bridge error is a write failure, not a read failure", async () =>
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: () => {
+    apply_preview_action: () => {
       throw new Error("bridge dropped");
     }
   });
@@ -662,20 +877,20 @@ test("a second click cannot start another apply while one is in flight", async (
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: () => inFlight.then(() => completed(verifiedChange()))
+    apply_preview_action: () => inFlight.then(() => completed(verifiedChange()))
   });
   const apply = harness.elements.get("apply");
   apply.click();
   apply.click();
   assert.equal(apply.disabled, true);
   assert.equal(
-    harness.calls.filter((call) => call.command === "apply_preview").length,
+    harness.calls.filter((call) => call.command === "apply_preview_action").length,
     1
   );
   release();
   await settle();
   assert.equal(
-    harness.calls.filter((call) => call.command === "apply_preview").length,
+    harness.calls.filter((call) => call.command === "apply_preview_action").length,
     1
   );
 });
@@ -688,7 +903,7 @@ test("a write refusal re-reads recovery and keeps apply disabled", async () => {
       recoveryReads += 1;
       return completed(recoveryStatus({ writesPermitted: recoveryReads === 1 }));
     },
-    apply_preview: refused({ reason: "preview_not_current", preview_id: "preview-1" })
+    apply_preview_action: refused({ reason: "preview_not_current", preview_id: "preview-1" })
   });
   assert.equal(harness.elements.get("apply").disabled, false);
   harness.elements.get("apply").click();
@@ -713,7 +928,7 @@ test("a build change shows the restore diff and waits for explicit confirmation"
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: completed(verifiedChange()),
+    apply_preview_action: completed(verifiedChange()),
     undo_transaction: refused({ reason: "windows_build_changed", plan }),
     restore_after_build_change: completed(
       verifiedChange({ verified_state: { run_state: "running", start_type: "automatic" } })
@@ -769,7 +984,7 @@ test("a build change refusal explains the diff in both languages", async () => {
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: completed(verifiedChange()),
+    apply_preview_action: completed(verifiedChange()),
     undo_transaction: refused({
       reason: "windows_build_changed",
       plan: {
@@ -821,7 +1036,7 @@ test("a pending recovery refusal names the blocking transaction", async () => {
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: completed(verifiedChange()),
+    apply_preview_action: completed(verifiedChange()),
     undo_transaction: refused({
       reason: "pending_recovery_blocks_restore",
       transaction_id: "tx-9",
@@ -1080,7 +1295,7 @@ test("cancelling windows approval is reported without a verified change", async 
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: { outcome: "elevation_cancelled" }
+    apply_preview_action: { outcome: "elevation_cancelled" }
   });
   harness.elements.get("apply").click();
   await settle();
@@ -1105,7 +1320,7 @@ test("an unavailable worker is reported and never counted as success", async () 
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: { outcome: "worker_unavailable", payload: { detail: "disconnected" } }
+    apply_preview_action: { outcome: "worker_unavailable", payload: { detail: "disconnected" } }
   });
   harness.elements.get("apply").click();
   await settle();
@@ -1130,7 +1345,7 @@ test("a worker that dies during undo is reported and the change stays unverified
   const harness = await createHarness({
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus({ writesPermitted: true })),
-    apply_preview: completed(verifiedChange()),
+    apply_preview_action: completed(verifiedChange()),
     undo_transaction: { outcome: "worker_unavailable", payload: { detail: "disconnected" } }
   });
   harness.elements.get("apply").click();

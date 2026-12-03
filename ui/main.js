@@ -28,6 +28,7 @@
     lastChange: null,
     buildChange: null,
     lastAbandon: null,
+    actionButtons: [],
     applyInFlight: false,
     undoInFlight: false,
     restoreInFlight: false,
@@ -165,9 +166,20 @@
     return state.recovery ? state.recovery.terminal_transactions || 0 : 0;
   }
 
+  function applicableActions() {
+    return state.preview
+      ? state.preview.actions.filter((action) => action.disposition === "applicable")
+      : [];
+  }
+
   function renderApplyAvailability() {
     const inFlight = busy();
-    elements.apply.disabled = inFlight || !writesAllowed();
+    const applicable = applicableActions();
+    elements.apply.hidden = applicable.length !== 1;
+    elements.apply.disabled = inFlight || !writesAllowed() || applicable.length !== 1;
+    state.actionButtons.forEach((entry) => {
+      entry.button.disabled = inFlight || !writesAllowed();
+    });
     elements.undo.disabled = inFlight || !state.lastChange || pendingRecovery();
     elements.clearHistory.disabled = inFlight || terminalHistory() === 0;
     renderBuildChange(inFlight);
@@ -191,8 +203,13 @@
       });
     } else if (state.status.key) {
       const params = { ...state.status.params };
+      if (!params.service && params.actionId) {
+        params.service = actionName(params.actionId);
+      }
       if (params.state && typeof params.state === "object") {
-        params.state = serviceText(params.state);
+        params.state = params.state.kind
+          ? operationSnapshotText(params.state)
+          : serviceText(params.state);
       }
       elements.status.textContent = t(state.status.key, params);
     } else {
@@ -316,6 +333,9 @@
     if (refusal.reason === "invalid_transaction_id") {
       return t("status.invalidTransaction", { value: refusal.value });
     }
+    if (refusal.reason === "invalid_action_id") {
+      return t("status.invalidAction", { value: refusal.value });
+    }
     if (refusal.reason === "consent_mismatch") {
       return t("status.consentMismatch");
     }
@@ -330,6 +350,12 @@
     }
     if (refusal.reason === "no_applicable_action") {
       return t("status.noApplicableAction");
+    }
+    if (refusal.reason === "action_not_in_preview") {
+      return t("status.actionNotInPreview", { actionId: refusal.action_id });
+    }
+    if (refusal.reason === "action_not_applicable") {
+      return t("status.actionNotApplicable", { actionId: refusal.action_id });
     }
     if (refusal.reason === "batch_apply_unsupported") {
       return t("status.batchApplyUnsupported", { count: refusal.actions });
@@ -528,7 +554,27 @@
 
     const evidence = evidenceBlock(action.evidence, "action.evidence");
 
-    card.append(head, facts, reason, evidence);
+    card.append(head, facts, reason);
+
+    if (action.disposition === "applicable") {
+      const controls = document.createElement("div");
+      controls.className = "action-controls";
+      const consent = document.createElement("p");
+      consent.className = "action-consent";
+      consent.textContent = t("action.applyHint");
+      const apply = document.createElement("button");
+      apply.type = "button";
+      apply.className =
+        "button border-accent-border bg-primary-surface text-accent enabled:hover:border-border-hover";
+      apply.textContent = t("action.apply");
+      apply.disabled = busy() || !writesAllowed();
+      apply.addEventListener("click", () => applyPreviewAction(action.action_id));
+      state.actionButtons.push({ actionId: action.action_id, button: apply });
+      controls.append(apply, consent);
+      card.append(controls);
+    }
+
+    card.append(evidence);
     return card;
   }
 
@@ -598,16 +644,17 @@
 
   function renderPreview() {
     const preview = state.preview;
+    state.actionButtons = [];
     elements.platformBadge.className = "badge";
     elements.platformBadge.textContent = "";
     elements.actionList.replaceChildren();
-    renderApplyAvailability();
     elements.windowsVersion.textContent = "";
     elements.identity.textContent = "";
     elements.powerPlan.textContent = "";
     elements.catalogVersion.textContent = "";
 
     if (!preview) {
+      renderApplyAvailability();
       renderCatalog();
       return;
     }
@@ -619,6 +666,7 @@
     elements.platformBadge.textContent = t("platform." + preview.platform);
     elements.platformBadge.classList.add(platformClasses[preview.platform]);
     preview.actions.forEach((action) => elements.actionList.append(renderAction(action)));
+    renderApplyAvailability();
     renderCatalog();
   }
 
@@ -742,6 +790,17 @@
     loadPreview();
   }
 
+  function changeServiceText(change) {
+    return change.service || actionName(change.action_id);
+  }
+
+  function changeStateText(change) {
+    if (change.verified_state) {
+      return serviceText(change.verified_state);
+    }
+    return operationSnapshotText(change.operation);
+  }
+
   function renderChange() {
     const change = state.lastChange;
     if (!change) {
@@ -750,8 +809,8 @@
       return;
     }
     elements.changeSummary.textContent = t("change.summary", {
-      service: change.service,
-      state: serviceText(change.verified_state),
+      service: changeServiceText(change),
+      state: changeStateText(change),
       transactionId: change.transaction_id
     });
     renderApplyAvailability();
@@ -1088,22 +1147,36 @@
     renderRecovery();
   }
 
-  async function applyPreview() {
+  function applyPreview() {
+    const actions = applicableActions();
+    if (actions.length !== 1) {
+      return;
+    }
+    applyPreviewAction(actions[0].action_id);
+  }
+
+  async function applyPreviewAction(actionId) {
+    const preview = state.preview;
     if (
       !invoke ||
-      !state.preview ||
+      !preview ||
       busy() ||
       !writesAllowed()
     ) {
       return;
     }
+    const action = preview.actions.find((entry) => entry.action_id === actionId);
+    if (!action || action.disposition !== "applicable") {
+      return;
+    }
     state.applyInFlight = true;
     renderApplyAvailability();
-    const previewId = state.preview.id;
+    const previewId = preview.id;
     let reloadRecovery = true;
     try {
-      const outcome = await invoke("apply_preview", {
+      const outcome = await invoke("apply_preview_action", {
         previewId,
+        actionId,
         consentPreviewId: previewId
       });
       if (outcome.outcome === "completed") {
@@ -1112,7 +1185,8 @@
         renderChange();
         setStatus("status.applyVerified", {
           service: outcome.payload.service,
-          state: outcome.payload.verified_state,
+          actionId: outcome.payload.action_id,
+          state: outcome.payload.verified_state || outcome.payload.operation,
           transactionId: outcome.payload.transaction_id
         });
         await loadPreview({ quiet: true });
@@ -1163,7 +1237,8 @@
         renderChange();
         setStatus("status.undoVerified", {
           service: outcome.payload.service,
-          state: outcome.payload.verified_state,
+          actionId: outcome.payload.action_id,
+          state: outcome.payload.verified_state || outcome.payload.operation,
           transactionId: outcome.payload.transaction_id
         });
         await loadPreview({ quiet: true });
@@ -1210,7 +1285,8 @@
         state.buildChange = null;
         setStatus("status.undoVerified", {
           service: outcome.payload.service,
-          state: outcome.payload.verified_state,
+          actionId: outcome.payload.action_id,
+          state: outcome.payload.verified_state || outcome.payload.operation,
           transactionId: outcome.payload.transaction_id
         });
         await loadPreview({ quiet: true });
@@ -1263,7 +1339,8 @@
         }
         setStatus("status.undoVerified", {
           service: outcome.payload.service,
-          state: outcome.payload.verified_state,
+          actionId: outcome.payload.action_id,
+          state: outcome.payload.verified_state || outcome.payload.operation,
           transactionId: outcome.payload.transaction_id
         });
         await loadPreview({ quiet: true });

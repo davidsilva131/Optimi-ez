@@ -9,10 +9,10 @@ use custom_profiles::{
 };
 use optimi_domain::catalog::{Catalog, CatalogOverview};
 use optimi_domain::command::{
-    AbandonedTransaction, Consent, RecoveryStatus, Refusal, RestoreReport,
+    AbandonedTransaction, ActionConsent, Consent, RecoveryStatus, Refusal, RestoreReport,
 };
 use optimi_domain::custom_profile::CustomProfileSummary;
-use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, ReadOnlyJournal};
 use optimi_domain::model::{Preview, VerifiedChange};
 use optimi_ipc::client::WorkerClient;
@@ -149,6 +149,35 @@ fn apply_preview(
 }
 
 #[tauri::command]
+fn apply_preview_action(
+    state: State<'_, AppState>,
+    preview_id: String,
+    action_id: String,
+    consent_preview_id: String,
+) -> UiOutcome<VerifiedChange> {
+    let preview_id = match PreviewId::parse(preview_id.as_str()) {
+        Ok(preview_id) => preview_id,
+        Err(_) => return UiOutcome::Refused(Refusal::InvalidPreviewId { value: preview_id }),
+    };
+    let action_id = match ActionId::parse(action_id.as_str()) {
+        Ok(action_id) => action_id,
+        Err(_) => return UiOutcome::Refused(Refusal::InvalidActionId { value: action_id }),
+    };
+    let consent = match PreviewId::parse(consent_preview_id.as_str()) {
+        Ok(consent_id) => ActionConsent {
+            preview_id: consent_id,
+            action_id,
+        },
+        Err(_) => {
+            return UiOutcome::Refused(Refusal::InvalidPreviewId {
+                value: consent_preview_id,
+            });
+        }
+    };
+    lock(&state.session).apply_action(&preview_id, &consent)
+}
+
+#[tauri::command]
 fn undo_transaction(
     state: State<'_, AppState>,
     transaction_id: String,
@@ -242,6 +271,7 @@ pub fn run() {
             export_custom_profile,
             preview_profile,
             apply_preview,
+            apply_preview_action,
             undo_transaction,
             restore_transaction,
             restore_after_build_change,

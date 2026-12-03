@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use optimi_domain::command::{
     AbandonedTransaction, CommandOutcome, Consent, RecoveryStatus, RestoreReport,
 };
-use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{Preview, VerifiedChange};
 use serde::de::DeserializeOwned;
@@ -15,7 +15,7 @@ pub mod identity;
 #[cfg(windows)]
 pub mod pipe;
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub const FRAME_LENGTH_BYTES: usize = 4;
 pub const PIPE_NAME_PREFIX: &str = "optimi-ez-worker-";
@@ -33,6 +33,7 @@ pub struct Request {
 #[serde(tag = "name", content = "params", rename_all = "snake_case")]
 pub enum Command {
     Preview(PreviewRequest),
+    PreviewAction(PreviewActionRequest),
     Apply(ApplyRequest),
     Undo(UndoRequest),
     RestoreTransaction(RestoreTransactionRequest),
@@ -46,6 +47,13 @@ pub enum Command {
 #[serde(deny_unknown_fields)]
 pub struct PreviewRequest {
     pub profile_id: ProfileId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewActionRequest {
+    pub profile_id: ProfileId,
+    pub action_id: ActionId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

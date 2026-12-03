@@ -1,11 +1,11 @@
 use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::command::{
-    AbandonedTransaction, CommandFailure, CommandOutcome, Consent, DomainService, RecoveryStatus,
-    Refusal, RestoreReport,
+    AbandonedTransaction, ActionConsent, CommandFailure, CommandOutcome, Consent, DomainService,
+    RecoveryStatus, Refusal, RestoreReport,
 };
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, JournalStore};
-use optimi_domain::model::{Preview, VerifiedChange};
+use optimi_domain::model::{Disposition, Preview, VerifiedChange};
 use optimi_ipc::client::{WorkerClient, WorkerError, WorkerTransport};
 use serde::Serialize;
 
@@ -33,6 +33,11 @@ impl<T> From<CommandOutcome<T>> for UiOutcome<T> {
 
 pub trait WorkerGateway: Send {
     fn apply(&mut self, reviewed: &Preview) -> Result<CommandOutcome<VerifiedChange>, WorkerError>;
+    fn apply_action(
+        &mut self,
+        reviewed: &Preview,
+        action_id: &ActionId,
+    ) -> Result<CommandOutcome<VerifiedChange>, WorkerError>;
     fn undo(
         &mut self,
         transaction_id: &TransactionId,
@@ -55,6 +60,14 @@ pub trait WorkerGateway: Send {
 impl<T: WorkerTransport> WorkerGateway for WorkerClient<T> {
     fn apply(&mut self, reviewed: &Preview) -> Result<CommandOutcome<VerifiedChange>, WorkerError> {
         self.apply_reviewed(reviewed)
+    }
+
+    fn apply_action(
+        &mut self,
+        reviewed: &Preview,
+        action_id: &ActionId,
+    ) -> Result<CommandOutcome<VerifiedChange>, WorkerError> {
+        self.apply_action_reviewed(reviewed, action_id)
     }
 
     fn undo(
@@ -139,17 +152,51 @@ impl<A: SystemAdapter, J: JournalStore, W: WorkerGateway> Session<A, J, W> {
         if &consent.preview_id != preview_id {
             return UiOutcome::Refused(Refusal::ConsentMismatch);
         }
-        let reviewed = self
-            .last_preview
-            .as_ref()
-            .filter(|preview| &preview.id == preview_id)
-            .cloned();
-        let Some(reviewed) = reviewed else {
-            return UiOutcome::Refused(Refusal::PreviewNotCurrent {
-                preview_id: preview_id.to_string(),
-            });
+        let reviewed = match self.reviewed_preview(preview_id) {
+            Ok(reviewed) => reviewed,
+            Err(refusal) => return UiOutcome::Refused(refusal),
         };
         worker_outcome(self.worker.apply(&reviewed))
+    }
+
+    pub fn apply_action(
+        &mut self,
+        preview_id: &PreviewId,
+        consent: &ActionConsent,
+    ) -> UiOutcome<VerifiedChange> {
+        if &consent.preview_id != preview_id {
+            return UiOutcome::Refused(Refusal::ConsentMismatch);
+        }
+        let reviewed = match self.reviewed_preview(preview_id) {
+            Ok(reviewed) => reviewed,
+            Err(refusal) => return UiOutcome::Refused(refusal),
+        };
+        let Some(action) = reviewed
+            .actions
+            .iter()
+            .find(|action| action.action_id == consent.action_id)
+        else {
+            return UiOutcome::Refused(Refusal::ActionNotInPreview {
+                preview_id: preview_id.to_string(),
+                action_id: consent.action_id.to_string(),
+            });
+        };
+        if action.disposition != Disposition::Applicable {
+            return UiOutcome::Refused(Refusal::ActionNotApplicable {
+                action_id: consent.action_id.to_string(),
+            });
+        }
+        worker_outcome(self.worker.apply_action(&reviewed, &consent.action_id))
+    }
+
+    fn reviewed_preview(&self, preview_id: &PreviewId) -> Result<Preview, Refusal> {
+        self.last_preview
+            .as_ref()
+            .filter(|preview| &preview.id == preview_id)
+            .cloned()
+            .ok_or_else(|| Refusal::PreviewNotCurrent {
+                preview_id: preview_id.to_string(),
+            })
     }
 
     pub fn undo(&mut self, transaction_id: &TransactionId) -> UiOutcome<VerifiedChange> {

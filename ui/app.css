@@ -268,6 +268,14 @@
     @apply mb-3.5 border-l-2 border-l-border pl-3 text-muted;
   }
 
+  .action-controls {
+    @apply mb-3.5 flex flex-wrap items-center gap-3;
+  }
+
+  .action-consent {
+    @apply text-detail text-muted;
+  }
+
   .evidence {
     @apply grid gap-1 border-t border-t-border pt-3 text-detail;
   }

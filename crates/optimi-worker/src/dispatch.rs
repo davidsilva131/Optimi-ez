@@ -3,7 +3,7 @@ use optimi_domain::command::{
     AbandonConsent, AbandonedTransaction, BuildChangeConfirmation, CommandOutcome, Consent,
     DomainService, RecoveryStatus, RestoreReport,
 };
-use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, JournalStore};
 use optimi_domain::model::{Preview, VerifiedChange};
 use optimi_ipc::{
@@ -12,6 +12,11 @@ use optimi_ipc::{
 
 pub trait WorkerCommands {
     fn preview(&self, profile_id: &ProfileId) -> CommandOutcome<Preview>;
+    fn preview_action(
+        &self,
+        profile_id: &ProfileId,
+        action_id: &ActionId,
+    ) -> CommandOutcome<Preview>;
     fn apply(&self, preview_id: &PreviewId, consent: &Consent) -> CommandOutcome<VerifiedChange>;
     fn undo(&self, transaction_id: &TransactionId) -> CommandOutcome<VerifiedChange>;
     fn restore_transaction(
@@ -32,6 +37,14 @@ pub trait WorkerCommands {
 impl<A: SystemAdapter, J: JournalStore> WorkerCommands for DomainService<A, J> {
     fn preview(&self, profile_id: &ProfileId) -> CommandOutcome<Preview> {
         DomainService::preview(self, profile_id)
+    }
+
+    fn preview_action(
+        &self,
+        profile_id: &ProfileId,
+        action_id: &ActionId,
+    ) -> CommandOutcome<Preview> {
+        self.preview_action_ids(profile_id, std::slice::from_ref(action_id))
     }
 
     fn apply(&self, preview_id: &PreviewId, consent: &Consent) -> CommandOutcome<VerifiedChange> {
@@ -117,6 +130,9 @@ fn encode(response: Response) -> Vec<u8> {
 fn handle<C: WorkerCommands>(commands: &C, request: Request) -> ResponseBody {
     match request.command {
         Command::Preview(request) => ResponseBody::Preview(commands.preview(&request.profile_id)),
+        Command::PreviewAction(request) => {
+            ResponseBody::Preview(commands.preview_action(&request.profile_id, &request.action_id))
+        }
         Command::Apply(request) => {
             ResponseBody::Apply(commands.apply(&request.preview_id, &request.consent))
         }

@@ -229,6 +229,9 @@
   .grid {
     display: grid;
   }
+  .hidden {
+    display: none;
+  }
   .min-h-\[22px\] {
     min-height: 22px;
   }
@@ -700,6 +703,18 @@
     border-left-width: 2px;
     border-left-color: var(--color-border);
     padding-left: calc(var(--spacing) * 3);
+    color: var(--color-muted);
+  }
+  .action-controls {
+    margin-bottom: calc(var(--spacing) * 3.5);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: calc(var(--spacing) * 3);
+  }
+  .action-consent {
+    font-size: var(--text-detail);
+    line-height: var(--tw-leading, var(--text-detail--line-height));
     color: var(--color-muted);
   }
   .evidence {

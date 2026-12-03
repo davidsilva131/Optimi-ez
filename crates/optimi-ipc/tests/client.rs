@@ -3,11 +3,11 @@ mod support;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use optimi_domain::command::CommandOutcome;
-use optimi_domain::id::{PreviewId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, TransactionId};
 use optimi_ipc::client::{TransportError, WorkerClient, WorkerError, WorkerTransport};
 use optimi_ipc::{
-    AbandonRequest, ApplyRequest, Command, PROTOCOL_VERSION, PreviewRequest, ResponseBody,
-    RestoreTransactionRequest, UndoRequest,
+    AbandonRequest, ApplyRequest, Command, PROTOCOL_VERSION, PreviewActionRequest, PreviewRequest,
+    ResponseBody, RestoreTransactionRequest, UndoRequest,
 };
 
 #[derive(Default)]
@@ -133,6 +133,78 @@ fn apply_reviewed_previews_over_the_worker_and_applies_the_worker_preview() {
         })
     );
     assert_eq!(log.read().starts, 1);
+}
+
+#[test]
+fn apply_action_reviewed_reviews_only_the_chosen_action_and_applies_its_scoped_preview() {
+    let reviewed = support::preview("preview-1");
+    let action_id = ActionId::parse("diagtrack-privacy").expect("action id is valid");
+    let fresh = support::preview("preview-9");
+    let fresh_id = fresh.id.clone();
+    let transport = FakeTransport::new(Ok(()))
+        .with_reply(support::response_frame(
+            ResponseBody::Preview(CommandOutcome::Completed(fresh)),
+            1,
+        ))
+        .with_reply(support::response_frame(
+            ResponseBody::Apply(CommandOutcome::Completed(support::verified_change())),
+            2,
+        ));
+    let log = transport.log.clone();
+    let mut client = WorkerClient::new(transport);
+
+    let outcome = client
+        .apply_action_reviewed(&reviewed, &action_id)
+        .expect("the worker applies the reviewed action");
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Completed(support::verified_change())
+    );
+    assert_eq!(
+        log.commands(),
+        vec![
+            Command::PreviewAction(PreviewActionRequest {
+                profile_id: support::profile_id(),
+                action_id: action_id.clone(),
+            }),
+            Command::Apply(ApplyRequest {
+                preview_id: fresh_id.clone(),
+                consent: support::consent(fresh_id),
+            }),
+        ]
+    );
+    assert_eq!(log.read().starts, 1);
+}
+
+#[test]
+fn apply_action_does_not_send_an_apply_when_the_worker_action_changed() {
+    let reviewed = support::preview("preview-1");
+    let action_id = ActionId::parse("diagtrack-privacy").expect("action id is valid");
+    let mut changed = support::preview("preview-9");
+    changed.actions[0].observed = optimi_domain::model::Observation::observed(
+        optimi_domain::model::OperationSnapshot::Service {
+            state: support::target(),
+        },
+    );
+    let transport = FakeTransport::new(Ok(())).with_reply(support::response_frame(
+        ResponseBody::Preview(CommandOutcome::Completed(changed)),
+        1,
+    ));
+    let log = transport.log.clone();
+    let mut client = WorkerClient::new(transport);
+
+    let outcome = client
+        .apply_action_reviewed(&reviewed, &action_id)
+        .expect("a stale action is a refusal, not a transport failure");
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Refused(optimi_domain::command::Refusal::PreviewStateChanged {
+            preview_id: reviewed.id.to_string()
+        })
+    );
+    assert_eq!(log.commands().len(), 1);
 }
 
 #[test]

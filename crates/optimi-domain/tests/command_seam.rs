@@ -2939,6 +2939,83 @@ fn apply_refuses_a_preview_with_more_than_one_applicable_action() {
 }
 
 #[test]
+fn a_multi_action_preview_applies_each_action_as_its_own_transaction_and_undoes_only_the_last() {
+    let actions = vec![
+        catalog_action("diagtrack-privacy", "DiagTrack", target_state()),
+        catalog_action("sysmain-service", "SysMain", target_state()),
+    ];
+    let adapter = FakeSystemAdapter::new()
+        .with_service("DiagTrack", running_automatic())
+        .with_service("SysMain", running_automatic());
+    let journal = RecordingJournal::new(adapter.events());
+    let domain =
+        DomainService::with_catalog(adapter.clone(), journal.clone(), catalog_with(actions));
+    let preview = completed_preview(domain.preview(&profile()));
+    assert_eq!(preview.actions.len(), 2);
+    assert!(
+        preview
+            .actions
+            .iter()
+            .all(|action| action.disposition == Disposition::Applicable)
+    );
+
+    let diagtrack = ActionId::parse("diagtrack-privacy").expect("action id is valid");
+    let first_review =
+        completed_preview(domain.preview_action_ids(&profile(), std::slice::from_ref(&diagtrack)));
+    assert_eq!(first_review.actions.len(), 1);
+    let first = completed_change(domain.apply(&first_review.id, &consent(&first_review)));
+    assert_eq!(first.action_id, diagtrack);
+    assert_eq!(journal.snapshot().len(), 1);
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Verified);
+
+    let remaining = completed_preview(domain.preview(&profile()));
+    let diagtrack_after = remaining
+        .actions
+        .iter()
+        .find(|action| action.action_id == diagtrack)
+        .expect("the preview still lists the applied action");
+    let sysmain_after = remaining
+        .actions
+        .iter()
+        .find(|action| action.action_id.as_str() == "sysmain-service")
+        .expect("the preview still lists the pending action");
+    assert_eq!(diagtrack_after.disposition, Disposition::NoOp);
+    assert_eq!(sysmain_after.disposition, Disposition::Applicable);
+
+    let sysmain = ActionId::parse("sysmain-service").expect("action id is valid");
+    let second_review =
+        completed_preview(domain.preview_action_ids(&profile(), std::slice::from_ref(&sysmain)));
+    let second = completed_change(domain.apply(&second_review.id, &consent(&second_review)));
+    assert_eq!(second.action_id, sysmain);
+    assert_ne!(second.transaction_id, first.transaction_id);
+    assert_eq!(journal.snapshot().len(), 2);
+    assert_eq!(
+        journal.snapshot()[1].state,
+        TransactionState::Verified,
+        "each action keeps its own transaction"
+    );
+
+    let restored = completed_change(domain.undo(&second.transaction_id));
+    assert_eq!(restored.action_id.as_str(), "sysmain-service");
+    assert_eq!(
+        adapter
+            .service_state("SysMain")
+            .expect("SysMain remains readable"),
+        running_automatic()
+    );
+    assert_eq!(
+        adapter
+            .service_state("DiagTrack")
+            .expect("DiagTrack remains readable"),
+        target_state(),
+        "undoing the last action leaves the first change verified"
+    );
+    let records = journal.snapshot();
+    assert_eq!(records[0].state, TransactionState::Verified);
+    assert_eq!(records[1].state, TransactionState::Restored);
+}
+
+#[test]
 fn apply_uses_the_applicable_action_when_the_first_action_is_a_no_op() {
     let actions = vec![
         catalog_action("diagtrack-privacy", "DiagTrack", target_state()),

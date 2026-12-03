@@ -22,6 +22,12 @@ pub struct Consent {
     pub preview_id: PreviewId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionConsent {
+    pub preview_id: PreviewId,
+    pub action_id: ActionId,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum Refusal {
@@ -38,6 +44,9 @@ pub enum Refusal {
     InvalidTransactionId {
         value: String,
     },
+    InvalidActionId {
+        value: String,
+    },
     ConsentMismatch,
     PreviewNotCurrent {
         preview_id: String,
@@ -50,6 +59,13 @@ pub enum Refusal {
     },
     NoApplicableAction {
         preview_id: String,
+    },
+    ActionNotInPreview {
+        preview_id: String,
+        action_id: String,
+    },
+    ActionNotApplicable {
+        action_id: String,
     },
     BatchApplyUnsupported {
         preview_id: String,
