@@ -5,3 +5,4 @@ target
 **/mutants.out*/
 rustc-ice-*.txt
 /src-tauri/gen/schemas
+node_modules/

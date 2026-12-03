@@ -1,0 +1,201 @@
+@import "tailwindcss" source(none);
+@source "./*.html";
+@source "./*.js";
+
+@custom-variant mobile (@media (max-width: 720px));
+
+@theme static {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: monospace;
+
+  --color-bg: #0e1116;
+  --color-panel: #151a22;
+  --color-panel-strong: #1b212b;
+  --color-border: #262e3b;
+  --color-text: #e6ebf3;
+  --color-muted: #96a2b4;
+  --color-accent: #6ee7b7;
+  --color-accent-strong: #34d399;
+  --color-warning: #fbbf24;
+  --color-danger: #f87171;
+  --color-info: #93c5fd;
+  --color-glow: #1b2a35;
+  --color-accent-border: #2f5f4d;
+  --color-accent-surface: #12251f;
+  --color-danger-border: #6b3a3a;
+  --color-danger-surface: #2a1616;
+  --color-warning-border: #6b5a2a;
+  --color-warning-surface: #2a2312;
+  --color-info-border: #35506b;
+  --color-info-surface: #141f2b;
+  --color-border-hover: #3a4658;
+  --color-primary-surface: #163027;
+  --color-claim: #c8d1de;
+
+  --text-page: 22px;
+  --text-page--line-height: 1.5;
+  --text-card-title: 17px;
+  --text-card-title--line-height: 1.5;
+  --text-section: 15px;
+  --text-section--line-height: 1.5;
+  --text-body: 14px;
+  --text-body--line-height: 1.5;
+  --text-detail: 13px;
+  --text-detail--line-height: 1.5;
+  --text-label: 12px;
+  --text-label--line-height: 1.5;
+
+  --radius-panel: 16px;
+  --radius-card: 14px;
+  --radius-control: 10px;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    font-family: var(--font-sans);
+  }
+
+  body {
+    min-height: 100vh;
+    background: radial-gradient(circle at 20% -10%, var(--color-glow) 0%, var(--color-bg) 45%);
+    color: var(--color-text);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
+  h1,
+  h2,
+  h3,
+  p,
+  dl,
+  dd {
+    margin: 0;
+  }
+}
+
+@layer components {
+  .lang-switch {
+    @apply inline-flex overflow-hidden rounded-control border border-border;
+  }
+
+  .lang-switch button {
+    @apply text-muted;
+  }
+
+  .lang-switch button.active {
+    @apply bg-panel-strong text-text;
+  }
+
+  .button {
+    @apply cursor-pointer rounded-control border border-border bg-panel-strong px-4 py-2 text-body font-semibold text-text;
+  }
+
+  .button:hover:not(:disabled) {
+    border-color: var(--color-border-hover);
+  }
+
+  .button:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+  }
+
+  .badge {
+    @apply inline-flex items-center whitespace-nowrap rounded-[999px] border border-border px-[10px] py-[3px] text-label font-semibold text-muted;
+  }
+
+  .platform-supported,
+  .disposition-applicable {
+    @apply border-accent-border bg-accent-surface text-accent;
+  }
+
+  .platform-unsupported,
+  .disposition-blocked {
+    @apply border-danger-border bg-danger-surface text-danger;
+  }
+
+  .platform-unknown,
+  .disposition-unknown {
+    @apply border-warning-border bg-warning-surface text-warning;
+  }
+
+  .disposition-no_op {
+    @apply border-info-border bg-info-surface text-info;
+  }
+
+  .fact-grid {
+    @apply grid gap-x-6 gap-y-4;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+
+  .fact-grid.compact {
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    margin: 14px 0;
+  }
+
+  .fact-grid dt {
+    @apply mb-[2px] text-label uppercase tracking-[0.05em] text-muted;
+  }
+
+  .fact-grid dd {
+    @apply tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  .hint {
+    @apply mt-1 text-detail text-muted;
+  }
+
+  .card {
+    @apply rounded-card border border-border bg-panel-strong p-[18px];
+  }
+
+  .recovery-card {
+    @apply grid gap-3;
+  }
+
+  .recovery-card .button {
+    justify-self: start;
+  }
+
+  .card header {
+    @apply flex items-start justify-between gap-4;
+  }
+
+  .card h3 {
+    @apply text-card-title font-semibold;
+  }
+
+  .eyebrow {
+    @apply block text-label uppercase tracking-[0.04em] text-muted;
+  }
+
+  .reason {
+    @apply mb-3.5 border-l-2 border-l-border pl-3 text-muted;
+  }
+
+  .evidence {
+    @apply grid gap-1 border-t border-t-border pt-3 text-detail;
+  }
+
+  .evidence-title {
+    @apply text-label font-semibold uppercase tracking-[0.05em] text-muted;
+  }
+
+  .evidence-source {
+    @apply font-semibold;
+  }
+
+  .evidence-url {
+    @apply text-label text-muted;
+    overflow-wrap: anywhere;
+  }
+
+  .evidence-meta {
+    @apply text-label text-muted;
+  }
+
+  .evidence-claim {
+    @apply text-claim;
+  }
+}

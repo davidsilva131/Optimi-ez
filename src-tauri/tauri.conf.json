@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "identifier": "dev.optimiez.desktop",
   "build": {
+    "beforeBuildCommand": "npm run css:build",
     "frontendDist": "../ui"
   },
   "app": {

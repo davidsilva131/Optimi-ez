@@ -2,7 +2,17 @@
   "name": "optimi-ez",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "test": "node --test ui/main.test.mjs"
+    "test": "node --test ui/main.test.mjs",
+    "css:build": "tailwindcss -i ./ui/app.css -o ./ui/styles.css",
+    "css:check": "node scripts/check-css.mjs",
+    "css:watch": "tailwindcss -i ./ui/app.css -o ./ui/styles.css --watch"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "^4.3.5",
+    "tailwindcss": "^4.3.5"
   }
 }
