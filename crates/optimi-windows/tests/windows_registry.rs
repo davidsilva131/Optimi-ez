@@ -17,8 +17,8 @@ fn preserves_the_exact_prior_registry_value_and_restores_absence() {
     let adapter = WindowsSystemAdapter;
     require_supported_windows(&adapter);
     let setting = RegistrySettingId::ProvisionalDwordFixture;
-    reg(&["add", FIXTURE_KEY, "/f"]);
-    reg(&["delete", FIXTURE_KEY, "/v", FIXTURE_VALUE, "/f"]);
+    let _fixture = FixtureKey::create();
+    reset_fixture_value(&adapter, setting);
 
     let absent = adapter
         .registry_setting(setting)
@@ -64,8 +64,16 @@ fn preserves_the_exact_prior_registry_value_and_restores_absence() {
             .expect("the deleted value reads as absent"),
         RegistrySnapshot::Absent
     );
+}
 
-    reg(&["delete", FIXTURE_KEY, "/f"]);
+fn reset_fixture_value(adapter: &impl SystemAdapter, setting: RegistrySettingId) {
+    if adapter
+        .registry_setting(setting)
+        .expect("the registry fixture value is readable")
+        != RegistrySnapshot::Absent
+    {
+        reg(&["delete", FIXTURE_KEY, "/v", FIXTURE_VALUE, "/f"]);
+    }
 }
 
 fn require_vm_write_gate() {
@@ -96,4 +104,31 @@ fn reg(arguments: &[&str]) {
         "registry fixture command failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+struct FixtureKey;
+
+impl FixtureKey {
+    fn create() -> Self {
+        reg(&["add", FIXTURE_KEY, "/f"]);
+        Self
+    }
+}
+
+impl Drop for FixtureKey {
+    fn drop(&mut self) {
+        let cleanup = Command::new("reg")
+            .args(["delete", FIXTURE_KEY, "/f"])
+            .output();
+        let failure = match cleanup {
+            Ok(output) if output.status.success() => return,
+            Ok(output) => String::from_utf8_lossy(&output.stderr).into_owned(),
+            Err(error) => error.to_string(),
+        };
+        if std::thread::panicking() {
+            eprintln!("registry fixture cleanup failed while unwinding: {failure}");
+        } else {
+            panic!("registry fixture cleanup failed: {failure}");
+        }
+    }
 }
