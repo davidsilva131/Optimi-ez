@@ -4,7 +4,7 @@ A transparent, reversible Windows optimizer for gaming, written in Rust.
 
 [Read this in Spanish → README.es.md](README.es.md)
 
-> **Status: one verified write path.** The app applies and undoes a single approved service action — DiagTrack, treated as a privacy decision — with an exact snapshot, read-back verification and recovery for interrupted transactions. The real write adapter has been exercised in a disposable Windows 11 VM through the harness. Do not use it as a general-purpose optimizer or to change services on a machine you care about.
+> **Status: one verified write path.** The app applies and undoes a single approved service action — DiagTrack, treated as a privacy decision — with an exact snapshot, read-back verification and recovery for interrupted transactions. The real write adapter has been exercised in a disposable Windows 11 VM, in an elevated guest session; the read path runs unattended through the harness. Do not use it as a general-purpose optimizer or to change services on a machine you care about.
 
 ## Objective
 

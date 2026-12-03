@@ -4,7 +4,7 @@ Un optimizador de Windows para juegos, transparente y reversible, escrito en Rus
 
 [Leer en inglés → README.md](README.md)
 
-> **Estado: una única escritura verificada.** La aplicación aplica y deshace una sola acción de servicio aprobada —DiagTrack, tratada como decisión de privacidad— con una instantánea exacta, relectura del estado y recuperación para transacciones interrumpidas. El adaptador real de escritura ya se ha ejercitado en una VM desechable de Windows 11 mediante el arnés. No la uses como optimizador general ni para cambiar servicios en un equipo que te importe.
+> **Estado: una única escritura verificada.** La aplicación aplica y deshace una sola acción de servicio aprobada —DiagTrack, tratada como decisión de privacidad— con una instantánea exacta, relectura del estado y recuperación para transacciones interrumpidas. El adaptador real de escritura ya se ha ejercitado en una VM desechable de Windows 11, en una sesión elevada del guest; la ruta de lectura corre desatendida mediante el arnés. No la uses como optimizador general ni para cambiar servicios en un equipo que te importe.
 
 ## Objetivo
 
