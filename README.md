@@ -38,7 +38,7 @@ La aplicación no promete FPS, latencia ni mejoras porcentuales. No la uses toda
 
 ## Interfaz
 
-La interfaz se sirve como archivos estáticos y usa Tailwind CSS solo en desarrollo. Para contribuir:
+La interfaz se sirve como archivos estáticos y usa Tailwind CSS solo en desarrollo. Requiere Node.js 20 o superior (`@tailwindcss/oxide`). Para contribuir:
 
 ```bash
 npm install
@@ -46,6 +46,10 @@ npm run css:build
 ```
 
 `ui/styles.css` se genera desde `ui/app.css`; no lo edites a mano. `npm run css:watch` lo regenera al guardar.
+
+`npm run css:check` regenera el CSS en un archivo temporal y termina con código distinto de cero si `ui/styles.css` no coincide con `ui/app.css` y las fuentes de la interfaz. Úsalo tras cambiar `ui/app.css`, `ui/index.html` o `ui/main.js`; queda fuera de `npm test` para que las pruebas de la interfaz solo necesiten Node.js.
+
+`tauri dev` no ejecuta `beforeBuildCommand`, y este repositorio no configura `beforeDevCommand`: durante el desarrollo, corre `npm run css:watch` en paralelo a `tauri dev` para que `ui/styles.css` siga a `ui/app.css`.
 
 ## Pruebas
 
