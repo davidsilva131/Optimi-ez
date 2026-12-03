@@ -3,6 +3,19 @@
   const invoke = window.__TAURI__ && window.__TAURI__.core ? window.__TAURI__.core.invoke : null;
   const profileId = "competitive";
 
+  const dispositionClasses = {
+    applicable: "disposition-applicable",
+    no_op: "disposition-no_op",
+    blocked: "disposition-blocked",
+    unknown: "disposition-unknown"
+  };
+
+  const platformClasses = {
+    supported: "platform-supported",
+    unsupported: "platform-unsupported",
+    unknown: "platform-unknown"
+  };
+
   const state = {
     language: "en",
     preview: null,
@@ -297,12 +310,12 @@
     title.textContent = action.service;
     titleGroup.append(eyebrow, title);
     const badge = document.createElement("span");
-    badge.className = "badge disposition-" + action.disposition;
+    badge.className = "badge " + dispositionClasses[action.disposition];
     badge.textContent = t("disposition." + action.disposition);
     head.append(titleGroup, badge);
 
     const facts = document.createElement("dl");
-    facts.className = "grid compact";
+    facts.className = "fact-grid compact";
     appendFact(facts, t("action.observed"), observationText(action.observed, serviceText));
     appendFact(facts, t("action.target"), serviceText(action.target));
     appendFact(facts, t("action.risk"), t("risk." + action.risk));
@@ -357,7 +370,7 @@
     elements.powerPlan.textContent = observationText(preview.active_power_plan, powerPlanText);
     elements.catalogVersion.textContent = preview.catalog_version;
     elements.platformBadge.textContent = t("platform." + preview.platform);
-    elements.platformBadge.classList.add("platform-" + preview.platform);
+    elements.platformBadge.classList.add(platformClasses[preview.platform]);
     preview.actions.forEach((action) => elements.actionList.append(renderAction(action)));
   }
 
@@ -398,7 +411,7 @@
     head.append(titleGroup);
 
     const facts = document.createElement("dl");
-    facts.className = "grid compact";
+    facts.className = "fact-grid compact";
     appendFact(facts, t("recovery.state"), t("transaction_state." + transaction.state));
     appendFact(facts, t("recovery.snapshot"), snapshotText(transaction.snapshot));
     appendFact(facts, t("recovery.observed"), observationText(transaction.observed, serviceText));
@@ -440,7 +453,7 @@
     head.append(titleGroup);
 
     const facts = document.createElement("dl");
-    facts.className = "grid compact";
+    facts.className = "fact-grid compact";
     appendFact(facts, t("recovery.state"), t("transaction_state.abandoned"));
     appendFact(facts, t("recovery.observed"), observationText(abandoned.observed, serviceText));
 

@@ -36,9 +36,20 @@ El panel de recuperación expone las transacciones pendientes del diario, con el
 
 La aplicación no promete FPS, latencia ni mejoras porcentuales. No la uses todavía para cambiar servicios en un equipo que no sea una VM de prueba.
 
+## Interfaz
+
+La interfaz se sirve como archivos estáticos y usa Tailwind CSS solo en desarrollo. Para contribuir:
+
+```bash
+npm install
+npm run css:build
+```
+
+`ui/styles.css` se genera desde `ui/app.css`; no lo edites a mano. `npm run css:watch` lo regenera al guardar.
+
 ## Pruebas
 
-La interfaz usa el runner integrado de Node.js y no tiene dependencias npm:
+La interfaz usa el runner integrado de Node.js. Las dependencias npm solo se usan para generar el CSS:
 
 ```bash
 npm test

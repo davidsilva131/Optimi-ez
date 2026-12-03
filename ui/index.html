@@ -7,27 +7,27 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <header class="topbar">
+    <header class="flex items-start justify-between gap-6 px-8 pt-7 pb-2 mobile:flex-col mobile:px-[18px]">
       <div>
-        <h1>Optimi-ez</h1>
-        <p class="subtitle" data-i18n="app.subtitle"></p>
+        <h1 class="text-page font-bold tracking-[0.02em]">Optimi-ez</h1>
+        <p class="max-w-[52ch] text-muted" data-i18n="app.subtitle"></p>
       </div>
-      <div class="topbar-side">
-        <span class="badge badge-readonly" data-i18n="app.verifiedWrites"></span>
+      <div class="flex items-center gap-3">
+        <span class="badge border-accent-border bg-accent-surface text-accent" data-i18n="app.verifiedWrites"></span>
         <div class="lang-switch" role="group" data-i18n-aria="lang.label">
-          <button type="button" data-lang="en" class="active">EN</button>
-          <button type="button" data-lang="es">ES</button>
+          <button type="button" data-lang="en" class="active cursor-pointer px-3 py-1.5 text-label font-semibold">EN</button>
+          <button type="button" data-lang="es" class="cursor-pointer px-3 py-1.5 text-label font-semibold">ES</button>
         </div>
       </div>
     </header>
 
-    <main>
-      <section class="panel" aria-labelledby="system-heading">
-        <div class="panel-head">
-          <h2 id="system-heading" data-i18n="system.title"></h2>
+    <main class="grid gap-[18px] px-8 pt-[18px] pb-10 mobile:px-[18px]">
+      <section class="rounded-panel border border-border bg-panel px-[22px] py-5" aria-labelledby="system-heading">
+        <div class="mb-4 flex items-start justify-between gap-4">
+          <h2 id="system-heading" class="text-section font-semibold uppercase tracking-[0.04em] text-muted" data-i18n="system.title"></h2>
           <span id="platform-badge" class="badge"></span>
         </div>
-        <dl class="grid">
+        <dl class="fact-grid">
           <div>
             <dt data-i18n="system.windows"></dt>
             <dd id="windows-version"></dd>
@@ -47,36 +47,36 @@
         </dl>
       </section>
 
-      <section class="panel" aria-labelledby="preview-heading">
-        <div class="panel-head">
+      <section class="rounded-panel border border-border bg-panel px-[22px] py-5" aria-labelledby="preview-heading">
+        <div class="mb-4 flex items-start justify-between gap-4">
           <div>
-            <h2 id="preview-heading" data-i18n="preview.title"></h2>
-            <p class="hint" data-i18n="preview.hint"></p>
+            <h2 id="preview-heading" class="text-section font-semibold uppercase tracking-[0.04em] text-muted" data-i18n="preview.title"></h2>
+            <p class="mt-1 text-detail text-muted" data-i18n="preview.hint"></p>
           </div>
-          <div class="button-row">
+          <div class="flex gap-2.5">
             <button id="refresh" type="button" class="button" data-i18n="preview.refresh"></button>
-            <button id="apply" type="button" class="button button-primary" data-i18n="preview.apply" disabled></button>
+            <button id="apply" type="button" class="button border-accent-border bg-primary-surface text-accent enabled:hover:border-border-hover" data-i18n="preview.apply" disabled></button>
           </div>
         </div>
-        <p id="status" class="status" role="status"></p>
-        <div id="action-list" class="stack"></div>
+        <p id="status" class="mb-3 min-h-[22px] text-muted" role="status"></p>
+        <div id="action-list" class="grid gap-[14px]"></div>
       </section>
 
-      <section class="panel" aria-labelledby="change-heading">
-        <div class="panel-head">
+      <section class="rounded-panel border border-border bg-panel px-[22px] py-5" aria-labelledby="change-heading">
+        <div class="mb-4 flex items-start justify-between gap-4">
           <div>
-            <h2 id="change-heading" data-i18n="change.title"></h2>
-            <p id="change-summary" class="hint"></p>
+            <h2 id="change-heading" class="text-section font-semibold uppercase tracking-[0.04em] text-muted" data-i18n="change.title"></h2>
+            <p id="change-summary" class="mt-1 text-detail text-muted"></p>
           </div>
           <button id="undo" type="button" class="button" data-i18n="change.undo" disabled></button>
         </div>
-        <p id="build-change" class="hint"></p>
+        <p id="build-change" class="mt-1 text-detail text-muted"></p>
         <button id="restore-anyway" type="button" class="button" data-i18n="change.restoreAnyway" disabled></button>
       </section>
 
-      <section class="panel" aria-labelledby="recovery-heading">
-        <h2 id="recovery-heading" data-i18n="recovery.title"></h2>
-        <dl class="grid">
+      <section class="rounded-panel border border-border bg-panel px-[22px] py-5" aria-labelledby="recovery-heading">
+        <h2 id="recovery-heading" class="text-section font-semibold uppercase tracking-[0.04em] text-muted" data-i18n="recovery.title"></h2>
+        <dl class="fact-grid">
           <div>
             <dt data-i18n="recovery.pending"></dt>
             <dd id="recovery-pending"></dd>
@@ -86,8 +86,8 @@
             <dd id="recovery-writes"></dd>
           </div>
         </dl>
-        <div id="recovery-restorable" class="stack"></div>
-        <p id="recovery-blocker" class="hint"></p>
+        <div id="recovery-restorable" class="grid gap-[14px]"></div>
+        <p id="recovery-blocker" class="mt-1 text-detail text-muted"></p>
       </section>
     </main>
 
