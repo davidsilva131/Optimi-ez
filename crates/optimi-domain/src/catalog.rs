@@ -1,14 +1,13 @@
 use crate::id::{ActionId, ProfileId};
 use crate::model::{
-    Evidence, MeasurementStatus, Risk, ServiceRunState, ServiceStartType, ServiceState,
+    Evidence, MeasurementStatus, Operation, Risk, ServiceRunState, ServiceStartType, ServiceState,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogAction {
     pub id: ActionId,
-    pub service: String,
     pub risk: Risk,
-    pub target: ServiceState,
+    pub operation: Operation,
     pub evidence: Evidence,
 }
 
@@ -38,12 +37,14 @@ impl Catalog {
     pub fn embedded() -> Self {
         let action = CatalogAction {
             id: ActionId::parse("diagtrack-privacy").expect("embedded action id is valid"),
-            service: "DiagTrack".to_owned(),
             risk: Risk::Low,
-            target: ServiceState {
-                run_state: ServiceRunState::Stopped,
-                start_type: ServiceStartType::Disabled,
-                delayed_start: false,
+            operation: Operation::Service {
+                service: "DiagTrack".to_owned(),
+                target: ServiceState {
+                    run_state: ServiceRunState::Stopped,
+                    start_type: ServiceStartType::Disabled,
+                    delayed_start: false,
+                },
             },
             evidence: Evidence {
                 source: "Microsoft Learn: Configure Windows diagnostic data in your organization".to_owned(),

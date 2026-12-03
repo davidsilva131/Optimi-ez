@@ -7,13 +7,15 @@ use crate::adapter::SystemAdapter;
 use crate::catalog::{Catalog, CatalogAction};
 use crate::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use crate::journal::{
-    ClearedHistory, JournalError, JournalLock, JournalRecord, JournalStore, TransactionState,
+    ClearedHistory, JournalError, JournalLock, JournalOperation, JournalRecord, JournalStore,
+    TransactionState,
 };
 use crate::model::{
-    ActionPreview, Disposition, DispositionReason, Gate, Observation, PlatformSupport, Preview,
-    ReadFailure, ServiceRunState, ServiceSnapshot, ServiceStartType, ServiceState, VerifiedChange,
-    WindowsVersion,
+    ActionPreview, Disposition, DispositionReason, Gate, Observation, Operation, OperationSnapshot,
+    PlatformSupport, Preview, ReadFailure, ServiceRunState, ServiceSnapshot, ServiceStartType,
+    ServiceState, VerifiedChange, WindowsVersion, WriteFailure,
 };
+use crate::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Consent {
@@ -78,6 +80,14 @@ pub enum Refusal {
         expected: ServiceState,
         current: ServiceState,
     },
+    RegistryRestoreConflict {
+        transaction_id: String,
+        expected: RegistrySnapshot,
+        current: RegistrySnapshot,
+    },
+    RegistryWindowsBuildChanged {
+        plan: RegistryRestorePlan,
+    },
     RestoreStateUnavailable {
         transaction_id: String,
     },
@@ -110,14 +120,14 @@ pub struct AbandonConsent {
 pub struct AbandonedTransaction {
     pub transaction_id: TransactionId,
     pub action_id: ActionId,
-    pub service: String,
-    pub observed: Observation<ServiceState>,
+    pub operation: Operation,
+    pub observed: Observation<OperationSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreObstacle {
     pub transaction_id: TransactionId,
-    pub service: String,
+    pub action_id: ActionId,
     pub state: TransactionState,
     pub refusal: Refusal,
 }
@@ -184,6 +194,16 @@ pub struct RestorePlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryRestorePlan {
+    pub transaction_id: TransactionId,
+    pub setting: RegistrySettingId,
+    pub recorded_windows: WindowsVersion,
+    pub current_windows: WindowsVersion,
+    pub snapshot: RegistrySnapshot,
+    pub current: Option<RegistrySnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildChangeConfirmation {
     pub transaction_id: TransactionId,
     pub confirmed_build: u32,
@@ -206,20 +226,22 @@ pub enum WriteBlocker {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingTransaction {
     pub transaction_id: TransactionId,
-    pub service: String,
+    pub action_id: ActionId,
+    pub operation: Operation,
     pub state: TransactionState,
-    pub snapshot: ServiceSnapshot,
-    pub observed: Observation<ServiceState>,
+    pub snapshot: Option<OperationSnapshot>,
+    pub observed: Observation<OperationSnapshot>,
 }
 
 impl From<&JournalRecord> for PendingTransaction {
     fn from(record: &JournalRecord) -> Self {
         Self {
             transaction_id: record.transaction_id.clone(),
-            service: record.service.clone(),
+            action_id: record.action_id.clone(),
+            operation: record.operation.operation(),
             state: record.state,
-            snapshot: record.snapshot.clone(),
-            observed: record.observed.clone(),
+            snapshot: record.operation.snapshot(),
+            observed: record.operation.observed(),
         }
     }
 }
@@ -455,88 +477,144 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 preview_id: preview_id.to_string(),
             });
         }
-        let observed = match self.adapter.service_state(&action.service) {
-            Ok(state) => state,
-            Err(ReadFailure::NotFound) => {
-                return CommandOutcome::Refused(Refusal::PreviewStateChanged {
-                    preview_id: preview_id.to_string(),
-                });
-            }
-            Err(_) => {
-                return CommandOutcome::Refused(Refusal::PreviewStateUnavailable {
-                    preview_id: preview_id.to_string(),
-                });
-            }
+        let prepared = match self.prepare_change(action_preview, &action, preview_id) {
+            Ok(prepared) => prepared,
+            Err(refusal) => return CommandOutcome::Refused(refusal),
         };
-        let observed_matches = matches!(
-            &action_preview.observed,
-            Observation::Observed { value } if *value == observed
-        );
-        if !observed_matches {
-            return CommandOutcome::Refused(Refusal::PreviewStateChanged {
-                preview_id: preview_id.to_string(),
-            });
-        }
-        if !observed.run_state.is_settled() {
-            return CommandOutcome::Refused(Refusal::ServiceStateNotSettled {
-                service: action.service.clone(),
-                state: observed.run_state,
-            });
-        }
 
         let transaction_id = self.next_transaction_id(&records);
         let mut record = JournalRecord {
             transaction_id: transaction_id.clone(),
             action_id: action.id.clone(),
-            service: action.service.clone(),
-            snapshot: ServiceSnapshot {
-                service: action.service.clone(),
-                existed: true,
-                state: Some(observed),
-            },
-            target: action.target,
             windows_version,
             interactive_identity,
             state: TransactionState::Applying,
-            observed: Observation::observed(observed),
+            operation: prepared.journal_operation(),
         };
         if self.journal.append(record.clone()).is_err() {
             return CommandOutcome::Failed(CommandFailure::JournalWrite);
         }
         self.consume_preview(preview_id);
 
-        if self
-            .adapter
-            .write_service_state(&action.service, action.target)
-            .is_err()
-        {
+        if prepared.write(&self.adapter).is_err() {
+            record
+                .operation
+                .set_observed(self.observe(&prepared.operation()));
             record.state = TransactionState::RecoveryRequired;
-            record.observed = self.observe_service(&action.service);
             return self.recovery_required(record);
         }
 
-        let verification = self.observe_service(&action.service);
-        let verified = matches!(
-            &verification,
-            Observation::Observed { value } if *value == action.target
-        );
-        record.observed = verification;
-        if !verified {
+        let verification = self.observe(&prepared.operation());
+        if !prepared.satisfied_by(&verification) {
+            record.operation.set_observed(verification);
             record.state = TransactionState::RecoveryRequired;
             return self.recovery_required(record);
         }
         let change = VerifiedChange {
             transaction_id: transaction_id.clone(),
             action_id: action.id.clone(),
-            service: action.service.clone(),
-            verified_state: action.target,
+            operation: prepared.verified_snapshot(),
         };
+        record.operation.set_observed(verification);
         record.state = TransactionState::Verified;
         if self.journal.update(record.clone()).is_err() {
             record.state = TransactionState::RecoveryRequired;
             return self.recovery_required(record);
         }
         CommandOutcome::Completed(change)
+    }
+
+    fn prepare_change(
+        &self,
+        action_preview: &ActionPreview,
+        action: &CatalogAction,
+        preview_id: &PreviewId,
+    ) -> Result<PreparedChange, Refusal> {
+        match &action.operation {
+            Operation::Service { service, target } => {
+                let observed = match self.adapter.service_state(service) {
+                    Ok(state) => state,
+                    Err(ReadFailure::NotFound) => {
+                        return Err(Refusal::PreviewStateChanged {
+                            preview_id: preview_id.to_string(),
+                        });
+                    }
+                    Err(_) => {
+                        return Err(Refusal::PreviewStateUnavailable {
+                            preview_id: preview_id.to_string(),
+                        });
+                    }
+                };
+                let matches_preview = matches!(
+                    &action_preview.observed,
+                    Observation::Observed {
+                        value: OperationSnapshot::Service { state }
+                    } if *state == observed
+                );
+                if !matches_preview {
+                    return Err(Refusal::PreviewStateChanged {
+                        preview_id: preview_id.to_string(),
+                    });
+                }
+                if !observed.run_state.is_settled() {
+                    return Err(Refusal::ServiceStateNotSettled {
+                        service: service.clone(),
+                        state: observed.run_state,
+                    });
+                }
+                Ok(PreparedChange::Service {
+                    service: service.clone(),
+                    snapshot: ServiceSnapshot {
+                        service: service.clone(),
+                        existed: true,
+                        state: Some(observed),
+                    },
+                    target: *target,
+                })
+            }
+            Operation::Registry { setting, target } => {
+                let observed = match self.adapter.registry_setting(*setting) {
+                    Ok(snapshot) => snapshot,
+                    Err(ReadFailure::NotFound) => {
+                        return Err(Refusal::PreviewStateChanged {
+                            preview_id: preview_id.to_string(),
+                        });
+                    }
+                    Err(_) => {
+                        return Err(Refusal::PreviewStateUnavailable {
+                            preview_id: preview_id.to_string(),
+                        });
+                    }
+                };
+                let matches_preview = matches!(
+                    &action_preview.observed,
+                    Observation::Observed {
+                        value: OperationSnapshot::Registry { snapshot }
+                    } if *snapshot == observed
+                );
+                if !matches_preview {
+                    return Err(Refusal::PreviewStateChanged {
+                        preview_id: preview_id.to_string(),
+                    });
+                }
+                Ok(PreparedChange::Registry {
+                    setting: *setting,
+                    snapshot: observed,
+                    target: target.clone(),
+                })
+            }
+        }
+    }
+
+    fn observe(&self, operation: &Operation) -> Observation<OperationSnapshot> {
+        match operation {
+            Operation::Service { service, .. } => self
+                .observe_service(service)
+                .map(|state| OperationSnapshot::Service { state }),
+            Operation::Registry { setting, .. } => self
+                .observe_registry(*setting)
+                .map(|snapshot| OperationSnapshot::Registry { snapshot }),
+        }
     }
 
     pub fn undo(&self, transaction_id: &TransactionId) -> CommandOutcome<VerifiedChange> {
@@ -606,7 +684,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 CommandOutcome::Completed(change) => restored.push(change),
                 CommandOutcome::Refused(refusal) => blocked.push(RestoreObstacle {
                     transaction_id: transaction_id.clone(),
-                    service: record.service.clone(),
+                    action_id: record.action_id.clone(),
                     state: record.state,
                     refusal,
                 }),
@@ -639,7 +717,11 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 transaction_id: consent.transaction_id.to_string(),
             });
         };
-        if record.service != consent.service {
+        let operates_on_consent = match &record.operation {
+            JournalOperation::Service { service, .. } => service == &consent.service,
+            JournalOperation::Registry { setting, .. } => setting.as_str() == consent.service,
+        };
+        if !operates_on_consent {
             return CommandOutcome::Refused(Refusal::AbandonConsentMismatch);
         }
         if record.state == TransactionState::Abandoned {
@@ -652,20 +734,20 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 transaction_id: record.transaction_id.to_string(),
             });
         }
-        let observed = self.observe_service(&record.service);
+        let observed = self.observe(&record.operation.operation());
         if self.restoration_obstacle(record, &observed).is_none() {
             return CommandOutcome::Refused(Refusal::TransactionRestorable {
                 transaction_id: record.transaction_id.to_string(),
             });
         }
         let mut record = record.clone();
-        record.observed = observed;
+        record.operation.set_observed(observed);
         record.state = TransactionState::Abandoned;
         let abandoned = AbandonedTransaction {
             transaction_id: record.transaction_id.clone(),
             action_id: record.action_id.clone(),
-            service: record.service.clone(),
-            observed: record.observed.clone(),
+            operation: record.operation.operation(),
+            observed: record.operation.observed(),
         };
         if self.journal.update(record).is_err() {
             return CommandOutcome::Failed(CommandFailure::JournalWrite);
@@ -717,17 +799,25 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 transaction_id: transaction_id.to_string(),
             });
         }
-        let Some(snapshot_state) = record.snapshot.state else {
+        if record.operation.snapshot().is_none() {
             return CommandOutcome::Refused(Refusal::TransactionNotRestorable {
                 transaction_id: transaction_id.to_string(),
                 state: record.state,
             });
-        };
-        if !snapshot_state.run_state.is_settled() {
-            return CommandOutcome::Refused(Refusal::TransactionNotRestorable {
-                transaction_id: transaction_id.to_string(),
-                state: record.state,
-            });
+        }
+        if let Some(snapshot) = record.operation.service_snapshot() {
+            let Some(state) = snapshot.state else {
+                return CommandOutcome::Refused(Refusal::TransactionNotRestorable {
+                    transaction_id: transaction_id.to_string(),
+                    state: record.state,
+                });
+            };
+            if !state.run_state.is_settled() {
+                return CommandOutcome::Refused(Refusal::TransactionNotRestorable {
+                    transaction_id: transaction_id.to_string(),
+                    state: record.state,
+                });
+            }
         }
         let windows_version = match self.check_platform() {
             Ok(version) => version,
@@ -736,84 +826,208 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
         if let Err(refusal) = self.check_anti_cheat() {
             return CommandOutcome::Refused(refusal);
         }
-        let observed = self.adapter.service_state(&record.service);
-        if windows_version.build != record.windows_version.build {
-            let confirmed = matches!(
-                build_change,
-                Some(confirmation)
-                    if confirmation.transaction_id == record.transaction_id
-                        && confirmation.confirmed_build == windows_version.build
-            );
-            if !confirmed {
-                return CommandOutcome::Refused(Refusal::WindowsBuildChanged {
-                    plan: RestorePlan {
-                        transaction_id: record.transaction_id.clone(),
-                        service: record.service.clone(),
-                        recorded_windows: record.windows_version.clone(),
-                        current_windows: windows_version,
-                        diff: restore_diff(&record, snapshot_state, observed),
+
+        match record.operation.clone() {
+            JournalOperation::Service {
+                service,
+                snapshot,
+                target,
+                observed,
+            } => {
+                let snapshot_state = snapshot
+                    .state
+                    .expect("restorable service snapshots carry an observed state");
+                let observed_current = self.adapter.service_state(&service);
+                if windows_version.build != record.windows_version.build {
+                    let confirmed = matches!(
+                        build_change,
+                        Some(confirmation)
+                            if confirmation.transaction_id == record.transaction_id
+                                && confirmation.confirmed_build == windows_version.build
+                    );
+                    if !confirmed {
+                        return CommandOutcome::Refused(Refusal::WindowsBuildChanged {
+                            plan: RestorePlan {
+                                transaction_id: record.transaction_id.clone(),
+                                service: service.clone(),
+                                recorded_windows: record.windows_version.clone(),
+                                current_windows: windows_version,
+                                diff: restore_diff(&snapshot, snapshot_state, observed_current),
+                            },
+                        });
+                    }
+                }
+                let Ok(current) = observed_current else {
+                    return CommandOutcome::Refused(Refusal::RestoreStateUnavailable {
+                        transaction_id: transaction_id.to_string(),
+                    });
+                };
+                let change = VerifiedChange {
+                    transaction_id: record.transaction_id.clone(),
+                    action_id: record.action_id.clone(),
+                    operation: OperationSnapshot::Service {
+                        state: snapshot_state,
                     },
-                });
-            }
-        }
-        let Ok(current) = observed else {
-            return CommandOutcome::Refused(Refusal::RestoreStateUnavailable {
-                transaction_id: transaction_id.to_string(),
-            });
-        };
-        let change = VerifiedChange {
-            transaction_id: record.transaction_id.clone(),
-            action_id: record.action_id.clone(),
-            service: record.service.clone(),
-            verified_state: snapshot_state,
-        };
-        match restoration(&record, current) {
-            Restoration::AlreadyAtSnapshot => {
-                record.observed = Observation::observed(current);
-                record.state = TransactionState::Restored;
-                if self.journal.update(record).is_err() {
+                };
+                match service_restoration(snapshot_state, target, observed, current) {
+                    Restoration::AlreadyAtSnapshot => {
+                        record.operation.set_observed(Observation::observed(
+                            OperationSnapshot::Service { state: current },
+                        ));
+                        record.state = TransactionState::Restored;
+                        if self.journal.update(record).is_err() {
+                            return CommandOutcome::Failed(CommandFailure::JournalWrite);
+                        }
+                        return CommandOutcome::Completed(change);
+                    }
+                    Restoration::Conflict => {
+                        return CommandOutcome::Refused(Refusal::RestoreConflict {
+                            transaction_id: transaction_id.to_string(),
+                            expected: snapshot_state,
+                            current,
+                        });
+                    }
+                    Restoration::Rewrite => {}
+                }
+                record.state = TransactionState::Restoring;
+                if self.journal.update(record.clone()).is_err() {
                     return CommandOutcome::Failed(CommandFailure::JournalWrite);
                 }
-                return CommandOutcome::Completed(change);
+                if self
+                    .adapter
+                    .write_service_state(&service, snapshot_state)
+                    .is_err()
+                {
+                    record.state = TransactionState::RecoveryRequired;
+                    record.operation.set_observed(
+                        self.observe_service(&service)
+                            .map(|state| OperationSnapshot::Service { state }),
+                    );
+                    return self.recovery_required(record);
+                }
+                let verification = self.observe_service(&service);
+                let restored = matches!(
+                    &verification,
+                    Observation::Observed { value } if *value == snapshot_state
+                );
+                record
+                    .operation
+                    .set_observed(verification.map(|state| OperationSnapshot::Service { state }));
+                if !restored {
+                    record.state = TransactionState::RecoveryRequired;
+                    return self.recovery_required(record);
+                }
+                record.state = TransactionState::Restored;
+                if self.journal.update(record.clone()).is_err() {
+                    record.state = TransactionState::RecoveryRequired;
+                    return self.recovery_required(record);
+                }
+                CommandOutcome::Completed(change)
             }
-            Restoration::Conflict => {
-                return CommandOutcome::Refused(Refusal::RestoreConflict {
-                    transaction_id: transaction_id.to_string(),
-                    expected: snapshot_state,
-                    current,
+            JournalOperation::Registry {
+                setting,
+                snapshot,
+                target,
+                observed,
+            } => {
+                let current_read = self.adapter.registry_setting(setting);
+                if windows_version.build != record.windows_version.build {
+                    let confirmed = matches!(
+                        build_change,
+                        Some(confirmation)
+                            if confirmation.transaction_id == record.transaction_id
+                                && confirmation.confirmed_build == windows_version.build
+                    );
+                    if !confirmed {
+                        return CommandOutcome::Refused(Refusal::RegistryWindowsBuildChanged {
+                            plan: RegistryRestorePlan {
+                                transaction_id: record.transaction_id.clone(),
+                                setting,
+                                recorded_windows: record.windows_version.clone(),
+                                current_windows: windows_version,
+                                snapshot: snapshot.clone(),
+                                current: current_read.ok(),
+                            },
+                        });
+                    }
+                }
+                let current = match current_read {
+                    Ok(snapshot) => snapshot,
+                    Err(_) => {
+                        return CommandOutcome::Refused(Refusal::RestoreStateUnavailable {
+                            transaction_id: transaction_id.to_string(),
+                        });
+                    }
+                };
+                let change = VerifiedChange {
+                    transaction_id: record.transaction_id.clone(),
+                    action_id: record.action_id.clone(),
+                    operation: OperationSnapshot::Registry {
+                        snapshot: snapshot.clone(),
+                    },
+                };
+                match registry_restoration(&snapshot, &target, &observed, &current) {
+                    Restoration::AlreadyAtSnapshot => {
+                        record.operation.set_observed(Observation::observed(
+                            OperationSnapshot::Registry { snapshot: current },
+                        ));
+                        record.state = TransactionState::Restored;
+                        if self.journal.update(record).is_err() {
+                            return CommandOutcome::Failed(CommandFailure::JournalWrite);
+                        }
+                        return CommandOutcome::Completed(change);
+                    }
+                    Restoration::Conflict => {
+                        return CommandOutcome::Refused(Refusal::RegistryRestoreConflict {
+                            transaction_id: transaction_id.to_string(),
+                            expected: snapshot,
+                            current,
+                        });
+                    }
+                    Restoration::Rewrite => {}
+                }
+                record.state = TransactionState::Restoring;
+                if self.journal.update(record.clone()).is_err() {
+                    return CommandOutcome::Failed(CommandFailure::JournalWrite);
+                }
+                let write_result = match &snapshot {
+                    RegistrySnapshot::Absent => self.adapter.delete_registry_setting(setting),
+                    RegistrySnapshot::Present { value } => {
+                        self.adapter.write_registry_setting(setting, value)
+                    }
+                };
+                if write_result.is_err() {
+                    record.state = TransactionState::RecoveryRequired;
+                    let observed = self.observe(&Operation::Registry {
+                        setting,
+                        target: target.clone(),
+                    });
+                    record.operation.set_observed(observed);
+                    return self.recovery_required(record);
+                }
+                let verification = self.adapter.registry_setting(setting);
+                let restored = matches!(
+                    &verification,
+                    Ok(value) if *value == snapshot
+                );
+                record.operation.set_observed(match verification {
+                    Ok(value) => {
+                        Observation::observed(OperationSnapshot::Registry { snapshot: value })
+                    }
+                    Err(failure) => Observation::unavailable(failure),
                 });
+                if !restored {
+                    record.state = TransactionState::RecoveryRequired;
+                    return self.recovery_required(record);
+                }
+                record.state = TransactionState::Restored;
+                if self.journal.update(record.clone()).is_err() {
+                    record.state = TransactionState::RecoveryRequired;
+                    return self.recovery_required(record);
+                }
+                CommandOutcome::Completed(change)
             }
-            Restoration::Rewrite => {}
         }
-        record.state = TransactionState::Restoring;
-        if self.journal.update(record.clone()).is_err() {
-            return CommandOutcome::Failed(CommandFailure::JournalWrite);
-        }
-        if self
-            .adapter
-            .write_service_state(&record.service, snapshot_state)
-            .is_err()
-        {
-            record.state = TransactionState::RecoveryRequired;
-            record.observed = self.observe_service(&record.service);
-            return self.recovery_required(record);
-        }
-        let verification = self.observe_service(&record.service);
-        let restored = matches!(
-            &verification,
-            Observation::Observed { value } if *value == snapshot_state
-        );
-        record.observed = verification;
-        if !restored {
-            record.state = TransactionState::RecoveryRequired;
-            return self.recovery_required(record);
-        }
-        record.state = TransactionState::Restored;
-        if self.journal.update(record.clone()).is_err() {
-            record.state = TransactionState::RecoveryRequired;
-            return self.recovery_required(record);
-        }
-        CommandOutcome::Completed(change)
     }
 
     pub fn recovery_status(&self) -> CommandOutcome<RecoveryStatus> {
@@ -838,20 +1052,33 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
     }
 
     fn action_preview(&self, action: &CatalogAction, platform: PlatformSupport) -> ActionPreview {
-        let observed = match self.adapter.service_state(&action.service) {
-            Ok(state) => Observation::observed(state),
-            Err(failure) => Observation::unavailable(failure),
-        };
-        let (disposition, reason) = disposition_for(platform, &observed, action.target);
-        ActionPreview {
-            action_id: action.id.clone(),
-            service: action.service.clone(),
-            risk: action.risk,
-            evidence: action.evidence.clone(),
-            target: action.target,
-            observed,
-            disposition,
-            reason,
+        match &action.operation {
+            Operation::Service { service, target } => {
+                let observed = self.observe_service(service);
+                let (disposition, reason) = disposition_for(platform, &observed, *target);
+                ActionPreview {
+                    action_id: action.id.clone(),
+                    risk: action.risk,
+                    evidence: action.evidence.clone(),
+                    operation: action.operation.clone(),
+                    observed: observed.map(|state| OperationSnapshot::Service { state }),
+                    disposition,
+                    reason,
+                }
+            }
+            Operation::Registry { setting, target } => {
+                let observed = self.observe_registry(*setting);
+                let (disposition, reason) = registry_disposition(platform, &observed, target);
+                ActionPreview {
+                    action_id: action.id.clone(),
+                    risk: action.risk,
+                    evidence: action.evidence.clone(),
+                    operation: action.operation.clone(),
+                    observed: observed.map(|snapshot| OperationSnapshot::Registry { snapshot }),
+                    disposition,
+                    reason,
+                }
+            }
         }
     }
 
@@ -886,45 +1113,110 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
         }
     }
 
+    fn observe_registry(&self, setting: RegistrySettingId) -> Observation<RegistrySnapshot> {
+        match self.adapter.registry_setting(setting) {
+            Ok(snapshot) => Observation::observed(snapshot),
+            Err(failure) => Observation::unavailable(failure),
+        }
+    }
+
     fn record_matches_catalog(&self, record: &JournalRecord) -> bool {
         let Some(action) = self.catalog.action(&record.action_id) else {
             return false;
         };
-        action.service == record.service
-            && action.target == record.target
-            && record.snapshot.existed
-            && record.snapshot.service == record.service
-            && record.snapshot.state.is_some()
+        match (&action.operation, &record.operation) {
+            (
+                Operation::Service { service, target },
+                JournalOperation::Service {
+                    service: recorded_service,
+                    snapshot,
+                    target: recorded_target,
+                    ..
+                },
+            ) => {
+                service == recorded_service
+                    && target == recorded_target
+                    && snapshot.existed
+                    && &snapshot.service == recorded_service
+                    && snapshot.state.is_some()
+            }
+            (
+                Operation::Registry { setting, target },
+                JournalOperation::Registry {
+                    setting: recorded_setting,
+                    target: recorded_target,
+                    ..
+                },
+            ) => setting == recorded_setting && target == recorded_target,
+            _ => false,
+        }
     }
 
     fn restoration_obstacle(
         &self,
         record: &JournalRecord,
-        observed: &Observation<ServiceState>,
+        observed: &Observation<OperationSnapshot>,
     ) -> Option<Refusal> {
-        let Some(snapshot) = record.snapshot.state else {
-            return Some(Refusal::TransactionNotRestorable {
-                transaction_id: record.transaction_id.to_string(),
-                state: record.state,
-            });
-        };
-        if !snapshot.run_state.is_settled() {
-            return Some(Refusal::TransactionNotRestorable {
-                transaction_id: record.transaction_id.to_string(),
-                state: record.state,
-            });
-        }
-        match observed {
-            Observation::Unavailable { .. } => Some(Refusal::RestoreStateUnavailable {
-                transaction_id: record.transaction_id.to_string(),
-            }),
-            Observation::Observed { value } => match restoration(record, *value) {
-                Restoration::Conflict => Some(Refusal::RestoreConflict {
+        match &record.operation {
+            JournalOperation::Service {
+                snapshot,
+                target,
+                observed: recorded,
+                ..
+            } => {
+                let snapshot_state = snapshot.state?;
+                if !snapshot_state.run_state.is_settled() {
+                    return Some(Refusal::TransactionNotRestorable {
+                        transaction_id: record.transaction_id.to_string(),
+                        state: record.state,
+                    });
+                }
+                match observed {
+                    Observation::Unavailable { .. } => Some(Refusal::RestoreStateUnavailable {
+                        transaction_id: record.transaction_id.to_string(),
+                    }),
+                    Observation::Observed {
+                        value: OperationSnapshot::Service { state },
+                    } => {
+                        match service_restoration(snapshot_state, *target, recorded.clone(), *state)
+                        {
+                            Restoration::Conflict => Some(Refusal::RestoreConflict {
+                                transaction_id: record.transaction_id.to_string(),
+                                expected: snapshot_state,
+                                current: *state,
+                            }),
+                            Restoration::AlreadyAtSnapshot | Restoration::Rewrite => None,
+                        }
+                    }
+                    Observation::Observed { .. } => Some(Refusal::TransactionNotRestorable {
+                        transaction_id: record.transaction_id.to_string(),
+                        state: record.state,
+                    }),
+                }
+            }
+            JournalOperation::Registry {
+                snapshot,
+                target,
+                observed: recorded,
+                ..
+            } => match observed {
+                Observation::Unavailable { .. } => Some(Refusal::RestoreStateUnavailable {
                     transaction_id: record.transaction_id.to_string(),
-                    expected: snapshot,
-                    current: *value,
                 }),
-                Restoration::AlreadyAtSnapshot | Restoration::Rewrite => None,
+                Observation::Observed {
+                    value: OperationSnapshot::Registry { snapshot: current },
+                } => match registry_restoration(snapshot, target, recorded, current) {
+                    Restoration::Conflict => Some(Refusal::RegistryRestoreConflict {
+                        transaction_id: record.transaction_id.to_string(),
+                        expected: snapshot.clone(),
+                        current: current.clone(),
+                    }),
+                    Restoration::AlreadyAtSnapshot | Restoration::Rewrite => None,
+                },
+                Observation::Observed { .. } => Some(Refusal::TransactionNotRestorable {
+                    transaction_id: record.transaction_id.to_string(),
+                    state: record.state,
+                }),
             },
         }
     }
@@ -988,6 +1280,106 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
     }
 }
 
+enum PreparedChange {
+    Service {
+        service: String,
+        snapshot: ServiceSnapshot,
+        target: ServiceState,
+    },
+    Registry {
+        setting: RegistrySettingId,
+        snapshot: RegistrySnapshot,
+        target: RegistryData,
+    },
+}
+
+impl PreparedChange {
+    fn journal_operation(&self) -> JournalOperation {
+        match self {
+            Self::Service {
+                service,
+                snapshot,
+                target,
+            } => JournalOperation::Service {
+                service: service.clone(),
+                snapshot: snapshot.clone(),
+                target: *target,
+                observed: Observation::observed(
+                    snapshot
+                        .state
+                        .expect("prepared service snapshots carry an observed state"),
+                ),
+            },
+            Self::Registry {
+                setting,
+                snapshot,
+                target,
+            } => JournalOperation::Registry {
+                setting: *setting,
+                snapshot: snapshot.clone(),
+                target: target.clone(),
+                observed: Observation::observed(snapshot.clone()),
+            },
+        }
+    }
+
+    fn operation(&self) -> Operation {
+        match self {
+            Self::Service {
+                service, target, ..
+            } => Operation::Service {
+                service: service.clone(),
+                target: *target,
+            },
+            Self::Registry {
+                setting, target, ..
+            } => Operation::Registry {
+                setting: *setting,
+                target: target.clone(),
+            },
+        }
+    }
+
+    fn write(&self, adapter: &impl SystemAdapter) -> Result<(), WriteFailure> {
+        match self {
+            Self::Service {
+                service, target, ..
+            } => adapter.write_service_state(service, *target),
+            Self::Registry {
+                setting, target, ..
+            } => adapter.write_registry_setting(*setting, target),
+        }
+    }
+
+    fn satisfied_by(&self, observed: &Observation<OperationSnapshot>) -> bool {
+        match self {
+            Self::Service { target, .. } => matches!(
+                observed,
+                Observation::Observed {
+                    value: OperationSnapshot::Service { state }
+                } if state == target
+            ),
+            Self::Registry { target, .. } => matches!(
+                observed,
+                Observation::Observed {
+                    value: OperationSnapshot::Registry {
+                        snapshot: RegistrySnapshot::Present { value }
+                    }
+                } if value == target
+            ),
+        }
+    }
+
+    fn verified_snapshot(&self) -> OperationSnapshot {
+        match self {
+            Self::Service { target, .. } => OperationSnapshot::Service { state: *target },
+            Self::Registry { target, .. } => OperationSnapshot::Registry {
+                snapshot: RegistrySnapshot::present(target.clone()),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Restoration {
     AlreadyAtSnapshot,
@@ -995,31 +1387,54 @@ enum Restoration {
     Conflict,
 }
 
-fn restoration(record: &JournalRecord, current: ServiceState) -> Restoration {
-    match record.snapshot.state {
-        Some(snapshot) if current == snapshot => Restoration::AlreadyAtSnapshot,
-        _ if current == record.target => Restoration::Rewrite,
-        _ if matches!(&record.observed, Observation::Observed { value } if *value == current) => {
-            Restoration::Rewrite
-        }
-        _ => Restoration::Conflict,
+fn service_restoration(
+    snapshot: ServiceState,
+    target: ServiceState,
+    observed: Observation<ServiceState>,
+    current: ServiceState,
+) -> Restoration {
+    if current == snapshot {
+        Restoration::AlreadyAtSnapshot
+    } else if current == target
+        || matches!(observed, Observation::Observed { value } if value == current)
+    {
+        Restoration::Rewrite
+    } else {
+        Restoration::Conflict
+    }
+}
+
+fn registry_restoration(
+    snapshot: &RegistrySnapshot,
+    target: &RegistryData,
+    observed: &Observation<RegistrySnapshot>,
+    current: &RegistrySnapshot,
+) -> Restoration {
+    if current == snapshot {
+        Restoration::AlreadyAtSnapshot
+    } else if matches!(current, RegistrySnapshot::Present { value } if value == target)
+        || matches!(observed, Observation::Observed { value } if value == current)
+    {
+        Restoration::Rewrite
+    } else {
+        Restoration::Conflict
     }
 }
 
 fn restore_diff(
-    record: &JournalRecord,
+    snapshot_record: &ServiceSnapshot,
     snapshot: ServiceState,
     observed: Result<ServiceState, ReadFailure>,
 ) -> RestoreDiff {
     match observed {
         Ok(current) => RestoreDiff {
-            existence: RestoreFieldDiff::compared(record.snapshot.existed, true),
+            existence: RestoreFieldDiff::compared(snapshot_record.existed, true),
             start_type: RestoreFieldDiff::compared(snapshot.start_type, current.start_type),
             run_state: RestoreFieldDiff::compared(snapshot.run_state, current.run_state),
             delayed_start: delayed_start_diff(snapshot, Some(current)),
         },
         Err(_) => RestoreDiff {
-            existence: RestoreFieldDiff::unavailable(record.snapshot.existed),
+            existence: RestoreFieldDiff::unavailable(snapshot_record.existed),
             start_type: RestoreFieldDiff::unavailable(snapshot.start_type),
             run_state: RestoreFieldDiff::unavailable(snapshot.run_state),
             delayed_start: delayed_start_diff(snapshot, None),
@@ -1095,6 +1510,34 @@ fn disposition_for(
             Observation::Observed { value } if *value == target => {
                 (Disposition::NoOp, DispositionReason::AlreadyAtTarget)
             }
+            Observation::Observed { .. } => {
+                (Disposition::Applicable, DispositionReason::TargetDiffers)
+            }
+        },
+    }
+}
+
+fn registry_disposition(
+    platform: PlatformSupport,
+    observed: &Observation<RegistrySnapshot>,
+    target: &RegistryData,
+) -> (Disposition, DispositionReason) {
+    match platform {
+        PlatformSupport::Unsupported => (
+            Disposition::Blocked,
+            DispositionReason::UnsupportedWindowsVersion,
+        ),
+        PlatformSupport::Unknown => (Disposition::Unknown, DispositionReason::PlatformUnknown),
+        PlatformSupport::Supported => match observed {
+            Observation::Unavailable {
+                failure: ReadFailure::NotFound,
+            } => (Disposition::Blocked, DispositionReason::RegistryKeyMissing),
+            Observation::Unavailable { .. } => {
+                (Disposition::Unknown, DispositionReason::StateUnavailable)
+            }
+            Observation::Observed {
+                value: RegistrySnapshot::Present { value },
+            } if value == target => (Disposition::NoOp, DispositionReason::AlreadyAtTarget),
             Observation::Observed { .. } => {
                 (Disposition::Applicable, DispositionReason::TargetDiffers)
             }

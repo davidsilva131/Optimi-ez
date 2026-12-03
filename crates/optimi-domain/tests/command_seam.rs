@@ -8,19 +8,22 @@ use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::catalog::{Catalog, CatalogAction, Profile};
 use optimi_domain::command::{
     AbandonConsent, AbandonedTransaction, BuildChangeConfirmation, CommandFailure, CommandOutcome,
-    Consent, DomainService, RecoveryStatus, Refusal, RestoreDiff, RestoreFieldDiff,
-    RestoreFieldStatus, RestorePlan, RestoreReport, WriteBlocker,
+    Consent, DomainService, RecoveryStatus, Refusal, RegistryRestorePlan, RestoreDiff,
+    RestoreFieldDiff, RestoreFieldStatus, RestorePlan, RestoreReport, WriteBlocker,
 };
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{
-    ClearedHistory, FileJournal, JournalError, JournalKey, JournalRecord, JournalStore,
-    MemoryJournal, TransactionState,
+    ClearedHistory, FileJournal, JournalError, JournalKey, JournalOperation, JournalRecord,
+    JournalStore, MemoryJournal, TransactionState,
 };
 use optimi_domain::model::{
     ActivePowerPlan, AntiCheatState, Disposition, DispositionReason, Evidence, Gate,
-    MeasurementStatus, Observation, PlatformSupport, Preview, ReadFailure, Risk, ServiceRunState,
-    ServiceSnapshot, ServiceStartType, ServiceState, VerifiedChange, WindowsIdentity,
-    WindowsProductType, WindowsVersion, WriteFailure,
+    MeasurementStatus, Observation, Operation, OperationSnapshot, PlatformSupport, Preview,
+    ReadFailure, Risk, ServiceRunState, ServiceSnapshot, ServiceStartType, ServiceState,
+    VerifiedChange, WindowsIdentity, WindowsProductType, WindowsVersion, WriteFailure,
+};
+use optimi_domain::registry::{
+    RegistryData, RegistrySettingId, RegistrySnapshot, RegistryValueType,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,21 +54,38 @@ struct ServiceWrite {
     target: ServiceState,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RegistryWrite {
+    Set {
+        setting: RegistrySettingId,
+        value: RegistryData,
+    },
+    Delete {
+        setting: RegistrySettingId,
+    },
+}
+
 struct FakeInner {
     version: Result<WindowsVersion, ReadFailure>,
     identity: Result<WindowsIdentity, ReadFailure>,
     power_plan: Result<ActivePowerPlan, ReadFailure>,
     services: HashMap<String, Result<ServiceState, ReadFailure>>,
+    registry: HashMap<RegistrySettingId, Result<RegistrySnapshot, ReadFailure>>,
     anti_cheat: Result<AntiCheatState, ReadFailure>,
     write_mode: WriteMode,
+    registry_write_mode: WriteMode,
+    registry_delete_mode: WriteMode,
     read_failure_after_write: Option<ReadFailure>,
+    read_failure_after_registry_write: Option<ReadFailure>,
     armed_read_failure: Option<ReadFailure>,
+    armed_registry_read_failure: Option<ReadFailure>,
 }
 
 #[derive(Clone)]
 struct FakeSystemAdapter {
     inner: Arc<Mutex<FakeInner>>,
     writes: Arc<Mutex<Vec<ServiceWrite>>>,
+    registry_writes: Arc<Mutex<Vec<RegistryWrite>>>,
     events: Arc<Mutex<Vec<String>>>,
     blocking: Arc<Mutex<Option<Arc<BlockingWrite>>>>,
 }
@@ -89,15 +109,21 @@ impl FakeSystemAdapter {
                     name: Some("Balanced".to_owned()),
                 }),
                 services: HashMap::new(),
+                registry: HashMap::new(),
                 anti_cheat: Ok(AntiCheatState {
                     active: false,
                     installed: false,
                 }),
                 write_mode: WriteMode::Apply,
+                registry_write_mode: WriteMode::Apply,
+                registry_delete_mode: WriteMode::Apply,
                 read_failure_after_write: None,
+                read_failure_after_registry_write: None,
                 armed_read_failure: None,
+                armed_registry_read_failure: None,
             })),
             writes: Arc::new(Mutex::new(Vec::new())),
+            registry_writes: Arc::new(Mutex::new(Vec::new())),
             events: Arc::new(Mutex::new(Vec::new())),
             blocking: Arc::new(Mutex::new(None)),
         }
@@ -150,6 +176,40 @@ impl FakeSystemAdapter {
         lock(&self.inner)
             .services
             .insert(name.to_owned(), Err(failure));
+    }
+
+    fn with_registry(self, setting: RegistrySettingId, snapshot: RegistrySnapshot) -> Self {
+        self.set_registry(setting, snapshot);
+        self
+    }
+
+    fn with_registry_failure(self, setting: RegistrySettingId, failure: ReadFailure) -> Self {
+        lock(&self.inner).registry.insert(setting, Err(failure));
+        self
+    }
+
+    fn set_registry(&self, setting: RegistrySettingId, snapshot: RegistrySnapshot) {
+        lock(&self.inner).registry.insert(setting, Ok(snapshot));
+    }
+
+    fn set_registry_write_mode(&self, mode: WriteMode) {
+        lock(&self.inner).registry_write_mode = mode;
+    }
+
+    fn set_registry_delete_mode(&self, mode: WriteMode) {
+        lock(&self.inner).registry_delete_mode = mode;
+    }
+
+    fn fail_registry_reads_after_write(&self, failure: ReadFailure) {
+        lock(&self.inner).read_failure_after_registry_write = Some(failure);
+    }
+
+    fn registry_write_count(&self) -> usize {
+        lock(&self.registry_writes).len()
+    }
+
+    fn registry_writes(&self) -> Vec<RegistryWrite> {
+        lock(&self.registry_writes).clone()
     }
 
     fn set_version(&self, version: WindowsVersion) {
@@ -251,6 +311,67 @@ impl SystemAdapter for FakeSystemAdapter {
                     *state = target;
                 }
                 inner.armed_read_failure = inner.read_failure_after_write;
+                Ok(())
+            }
+        }
+    }
+
+    fn registry_setting(
+        &self,
+        setting: RegistrySettingId,
+    ) -> Result<RegistrySnapshot, ReadFailure> {
+        lock(&self.events).push(format!("registry-read:{setting}"));
+        let mut inner = lock(&self.inner);
+        if let Some(failure) = inner.armed_registry_read_failure.take() {
+            return Err(failure);
+        }
+        inner
+            .registry
+            .get(&setting)
+            .cloned()
+            .unwrap_or(Err(ReadFailure::NotFound))
+    }
+
+    fn write_registry_setting(
+        &self,
+        setting: RegistrySettingId,
+        value: &RegistryData,
+    ) -> Result<(), WriteFailure> {
+        lock(&self.events).push(format!("registry-write:{setting}"));
+        lock(&self.registry_writes).push(RegistryWrite::Set {
+            setting,
+            value: value.clone(),
+        });
+        let mut inner = lock(&self.inner);
+        match inner.registry_write_mode {
+            WriteMode::Fail(failure) => Err(failure),
+            WriteMode::Ignore => {
+                inner.armed_registry_read_failure = inner.read_failure_after_registry_write;
+                Ok(())
+            }
+            WriteMode::StartTypeOnly | WriteMode::Apply => {
+                inner
+                    .registry
+                    .insert(setting, Ok(RegistrySnapshot::present(value.clone())));
+                inner.armed_registry_read_failure = inner.read_failure_after_registry_write;
+                Ok(())
+            }
+        }
+    }
+
+    fn delete_registry_setting(&self, setting: RegistrySettingId) -> Result<(), WriteFailure> {
+        lock(&self.events).push(format!("registry-delete:{setting}"));
+        lock(&self.registry_writes).push(RegistryWrite::Delete { setting });
+        let mut inner = lock(&self.inner);
+        match inner.registry_delete_mode {
+            WriteMode::Fail(failure) => Err(failure),
+            WriteMode::Ignore => {
+                inner.armed_registry_read_failure = inner.read_failure_after_registry_write;
+                Ok(())
+            }
+            WriteMode::StartTypeOnly | WriteMode::Apply => {
+                inner.registry.insert(setting, Ok(RegistrySnapshot::Absent));
+                inner.armed_registry_read_failure = inner.read_failure_after_registry_write;
                 Ok(())
             }
         }
@@ -414,29 +535,14 @@ fn ready_adapter() -> FakeSystemAdapter {
 }
 
 fn journaled_transaction(transaction_id: &str, state: TransactionState) -> JournalRecord {
-    JournalRecord {
-        transaction_id: TransactionId::parse(transaction_id).expect("transaction id is valid"),
-        action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
-        service: "DiagTrack".to_owned(),
-        snapshot: ServiceSnapshot {
-            service: "DiagTrack".to_owned(),
-            existed: true,
-            state: Some(running_automatic()),
-        },
-        target: target_state(),
-        windows_version: WindowsVersion {
-            major: 10,
-            minor: 0,
-            build: 22631,
-            product_type: WindowsProductType::Workstation,
-        },
-        interactive_identity: WindowsIdentity {
-            account: "player".to_owned(),
-            domain: Some("TEST".to_owned()),
-        },
+    journaled_service_transaction(
+        transaction_id,
+        "DiagTrack",
+        running_automatic(),
+        target_state(),
         state,
-        observed: Observation::observed(running_automatic()),
-    }
+        running_automatic(),
+    )
 }
 
 fn journaled_service_transaction(
@@ -450,13 +556,6 @@ fn journaled_service_transaction(
     JournalRecord {
         transaction_id: TransactionId::parse(transaction_id).expect("transaction id is valid"),
         action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
-        service: service.to_owned(),
-        snapshot: ServiceSnapshot {
-            service: service.to_owned(),
-            existed: true,
-            state: Some(snapshot),
-        },
-        target,
         windows_version: WindowsVersion {
             major: 10,
             minor: 0,
@@ -468,7 +567,95 @@ fn journaled_service_transaction(
             domain: Some("TEST".to_owned()),
         },
         state,
-        observed: Observation::observed(observed),
+        operation: JournalOperation::Service {
+            service: service.to_owned(),
+            snapshot: ServiceSnapshot {
+                service: service.to_owned(),
+                existed: true,
+                state: Some(snapshot),
+            },
+            target,
+            observed: Observation::observed(observed),
+        },
+    }
+}
+
+fn journaled_registry_transaction(
+    transaction_id: &str,
+    setting: RegistrySettingId,
+    snapshot: RegistrySnapshot,
+    target: RegistryData,
+    state: TransactionState,
+    observed: RegistrySnapshot,
+) -> JournalRecord {
+    JournalRecord {
+        transaction_id: TransactionId::parse(transaction_id).expect("transaction id is valid"),
+        action_id: ActionId::parse("registry-fixture").expect("action id is valid"),
+        windows_version: WindowsVersion {
+            major: 10,
+            minor: 0,
+            build: 22631,
+            product_type: WindowsProductType::Workstation,
+        },
+        interactive_identity: WindowsIdentity {
+            account: "player".to_owned(),
+            domain: Some("TEST".to_owned()),
+        },
+        state,
+        operation: JournalOperation::Registry {
+            setting,
+            snapshot,
+            target,
+            observed: Observation::observed(observed),
+        },
+    }
+}
+
+fn service_snapshot(state: ServiceState) -> OperationSnapshot {
+    OperationSnapshot::Service { state }
+}
+
+fn service_state_of(change: &VerifiedChange) -> ServiceState {
+    match &change.operation {
+        OperationSnapshot::Service { state } => *state,
+        other => panic!("expected a service change, found {other:?}"),
+    }
+}
+
+fn registry_snapshot_of(change: &VerifiedChange) -> RegistrySnapshot {
+    match &change.operation {
+        OperationSnapshot::Registry { snapshot } => snapshot.clone(),
+        other => panic!("expected a registry change, found {other:?}"),
+    }
+}
+
+fn observed_service(record: &JournalRecord) -> Observation<ServiceState> {
+    match &record.operation {
+        JournalOperation::Service { observed, .. } => observed.clone(),
+        other => panic!("expected a service record, found {other:?}"),
+    }
+}
+
+fn recorded_service_snapshot(record: &JournalRecord) -> ServiceSnapshot {
+    match &record.operation {
+        JournalOperation::Service { snapshot, .. } => snapshot.clone(),
+        other => panic!("expected a service record, found {other:?}"),
+    }
+}
+
+fn recorded_service_target(record: &JournalRecord) -> ServiceState {
+    match &record.operation {
+        JournalOperation::Service { target, .. } => *target,
+        other => panic!("expected a service record, found {other:?}"),
+    }
+}
+
+fn recorded_registry(record: &JournalRecord) -> (RegistrySnapshot, RegistryData) {
+    match &record.operation {
+        JournalOperation::Registry {
+            snapshot, target, ..
+        } => (snapshot.clone(), target.clone()),
+        other => panic!("expected a registry record, found {other:?}"),
     }
 }
 
@@ -541,16 +728,35 @@ fn remove_journal(path: &PathBuf) {
 fn catalog_action(id: &str, service: &str, target: ServiceState) -> CatalogAction {
     CatalogAction {
         id: ActionId::parse(id).expect("action id is valid"),
-        service: service.to_owned(),
         risk: Risk::Low,
-        target,
-        evidence: Evidence {
-            source: "test fixture".to_owned(),
-            url: "https://example.invalid/evidence".to_owned(),
-            date: "2026-01-01".to_owned(),
-            measurement: MeasurementStatus::NotMeasured,
-            claim_key: "claim.diagtrack-privacy".to_owned(),
+        operation: Operation::Service {
+            service: service.to_owned(),
+            target,
         },
+        evidence: fixture_evidence(),
+    }
+}
+
+fn catalog_registry_action(
+    id: &str,
+    setting: RegistrySettingId,
+    target: RegistryData,
+) -> CatalogAction {
+    CatalogAction {
+        id: ActionId::parse(id).expect("action id is valid"),
+        risk: Risk::Low,
+        operation: Operation::Registry { setting, target },
+        evidence: fixture_evidence(),
+    }
+}
+
+fn fixture_evidence() -> Evidence {
+    Evidence {
+        source: "test fixture".to_owned(),
+        url: "https://example.invalid/evidence".to_owned(),
+        date: "2026-01-01".to_owned(),
+        measurement: MeasurementStatus::NotMeasured,
+        claim_key: "claim.diagtrack-privacy".to_owned(),
     }
 }
 
@@ -582,11 +788,15 @@ fn preview_reports_observed_service_state() {
     assert_eq!(preview.actions[0].action_id.as_str(), "diagtrack-privacy");
     assert_eq!(preview.actions[0].disposition, Disposition::Applicable);
     assert_eq!(preview.actions[0].reason, DispositionReason::TargetDiffers);
-    assert_eq!(preview.actions[0].target, target_state());
+    match &preview.actions[0].operation {
+        Operation::Service { target, .. } => assert_eq!(*target, target_state()),
+        other => panic!("expected a service operation, found {other:?}"),
+    }
     assert!(matches!(
         &preview.actions[0].observed,
-        Observation::Observed { value } if value.run_state == ServiceRunState::Running
-            && value.start_type == ServiceStartType::Automatic
+        Observation::Observed { value: OperationSnapshot::Service { state } }
+            if state.run_state == ServiceRunState::Running
+                && state.start_type == ServiceStartType::Automatic
     ));
     assert!(matches!(
         &preview.windows_version,
@@ -765,8 +975,8 @@ fn apply_journals_the_exact_snapshot_before_writing() {
     let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
 
     assert_eq!(change.transaction_id.as_str(), "tx-1");
-    assert_eq!(change.service, "DiagTrack");
-    assert_eq!(change.verified_state, target_state());
+    assert_eq!(change.action_id.as_str(), "diagtrack-privacy");
+    assert_eq!(service_state_of(&change), target_state());
     assert_eq!(adapter.write_count(), 1);
 
     let log = lock(&events);
@@ -783,10 +993,11 @@ fn apply_journals_the_exact_snapshot_before_writing() {
     let records = journal.snapshot();
     assert_eq!(records.len(), 1);
     let record = &records[0];
-    assert_eq!(record.snapshot.service, "DiagTrack");
-    assert!(record.snapshot.existed);
-    assert_eq!(record.snapshot.state, Some(running_automatic()));
-    assert_eq!(record.target, target_state());
+    let snapshot = recorded_service_snapshot(record);
+    assert_eq!(snapshot.service, "DiagTrack");
+    assert!(snapshot.existed);
+    assert_eq!(snapshot.state, Some(running_automatic()));
+    assert_eq!(recorded_service_target(record), target_state());
     assert_eq!(record.windows_version.build, 22631);
     assert_eq!(record.interactive_identity.account, "player");
     assert_eq!(record.state, TransactionState::Verified);
@@ -818,7 +1029,7 @@ fn apply_succeeds_only_after_reading_the_written_state_back() {
     let preview = completed_preview(domain.preview(&profile()));
     let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
 
-    assert_eq!(change.verified_state, target_state());
+    assert_eq!(service_state_of(&change), target_state());
     assert_eq!(
         adapter
             .service_state("DiagTrack")
@@ -904,7 +1115,7 @@ fn apply_reports_recovery_required_when_the_read_back_fails() {
     let records = journal.snapshot();
     assert_eq!(records[0].state, TransactionState::RecoveryRequired);
     assert!(matches!(
-        records[0].observed,
+        observed_service(&records[0]),
         Observation::Unavailable {
             failure: ReadFailure::AccessDenied
         }
@@ -1252,7 +1463,7 @@ fn undo_restores_the_exact_snapshot_and_verifies_it() {
     let restored = completed_change(domain.undo(&change.transaction_id));
 
     assert_eq!(restored.transaction_id, change.transaction_id);
-    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(service_state_of(&restored), running_automatic());
     assert_eq!(
         adapter
             .service_state("DiagTrack")
@@ -1263,7 +1474,7 @@ fn undo_restores_the_exact_snapshot_and_verifies_it() {
     let records = journal.snapshot();
     assert_eq!(records[0].state, TransactionState::Restored);
     assert_eq!(
-        records[0].observed,
+        observed_service(&records[0]),
         Observation::observed(running_automatic())
     );
     let status = completed_status(domain.recovery_status());
@@ -1299,7 +1510,7 @@ fn undo_reports_recovery_required_when_restore_cannot_be_verified() {
 
     adapter.set_write_mode(WriteMode::Apply);
     let restored = completed_change(domain.undo(&change.transaction_id));
-    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(service_state_of(&restored), running_automatic());
     assert_eq!(journal.snapshot()[0].state, TransactionState::Restored);
     assert!(completed_status(domain.recovery_status()).writes_permitted);
 }
@@ -1328,7 +1539,10 @@ fn restore_reports_recovery_required_when_the_rewrite_fails() {
     );
     let records = journal.snapshot();
     assert_eq!(records[0].state, TransactionState::RecoveryRequired);
-    assert_eq!(records[0].observed, Observation::observed(target_state()));
+    assert_eq!(
+        observed_service(&records[0]),
+        Observation::observed(target_state())
+    );
 }
 
 #[test]
@@ -1371,7 +1585,7 @@ fn restore_reports_recovery_required_when_the_restored_state_cannot_be_journaled
     );
     assert_eq!(
         status.pending_transactions[0].observed,
-        Observation::observed(running_automatic())
+        Observation::observed(service_snapshot(running_automatic()))
     );
     assert_eq!(adapter.write_count(), 2);
     assert_eq!(
@@ -1382,7 +1596,10 @@ fn restore_reports_recovery_required_when_the_restored_state_cannot_be_journaled
     );
     let records = journal.snapshot();
     assert_eq!(records[0].state, TransactionState::Restoring);
-    assert_eq!(records[0].observed, Observation::observed(target_state()));
+    assert_eq!(
+        observed_service(&records[0]),
+        Observation::observed(target_state())
+    );
 }
 
 #[test]
@@ -1686,7 +1903,10 @@ fn abandon_closes_a_transaction_whose_service_disappeared() {
     }));
 
     assert_eq!(abandoned.transaction_id, transaction_id);
-    assert_eq!(abandoned.service, "DiagTrack");
+    match &abandoned.operation {
+        Operation::Service { service, .. } => assert_eq!(service, "DiagTrack"),
+        other => panic!("expected a service operation, found {other:?}"),
+    }
     assert_eq!(
         abandoned.observed,
         Observation::unavailable(ReadFailure::NotFound)
@@ -1694,7 +1914,7 @@ fn abandon_closes_a_transaction_whose_service_disappeared() {
     let records = journal.snapshot();
     assert_eq!(records[0].state, TransactionState::Abandoned);
     assert_eq!(
-        records[0].observed,
+        observed_service(&records[0]),
         Observation::unavailable(ReadFailure::NotFound)
     );
     let status = completed_status(domain.recovery_status());
@@ -1823,7 +2043,7 @@ fn restore_all_reports_transactions_it_cannot_restore() {
     assert_eq!(report.restored[0].transaction_id.as_str(), "tx-2");
     assert_eq!(report.blocked.len(), 1);
     assert_eq!(report.blocked[0].transaction_id.as_str(), "tx-1");
-    assert_eq!(report.blocked[0].service, "DiagTrack");
+    assert_eq!(report.blocked[0].action_id.as_str(), "diagtrack-privacy");
     assert_eq!(
         report.blocked[0].refusal,
         Refusal::RestoreStateUnavailable {
@@ -1876,7 +2096,7 @@ fn apply_recovers_through_undo_when_verification_failed() {
     adapter.set_write_mode(WriteMode::Apply);
     let restored = completed_change(domain.undo(&transaction_id));
 
-    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(service_state_of(&restored), running_automatic());
     assert!(completed_status(domain.recovery_status()).writes_permitted);
 }
 
@@ -1929,9 +2149,17 @@ fn a_pending_transaction_is_restorable_after_the_service_restarts() {
     let status = completed_status(domain.recovery_status());
     assert_eq!(status.pending_transactions.len(), 1);
     let pending = &status.pending_transactions[0];
-    assert_eq!(pending.service, "DiagTrack");
+    match &pending.operation {
+        Operation::Service { service, .. } => assert_eq!(service, "DiagTrack"),
+        other => panic!("expected a service operation, found {other:?}"),
+    }
     assert_eq!(pending.state, TransactionState::RecoveryRequired);
-    assert_eq!(pending.snapshot.state, Some(running_automatic()));
+    match &pending.snapshot {
+        Some(OperationSnapshot::Service { state }) => {
+            assert_eq!(*state, running_automatic());
+        }
+        other => panic!("expected a service snapshot, found {other:?}"),
+    }
     drop(domain);
 
     adapter.set_write_mode(WriteMode::Apply);
@@ -1949,7 +2177,7 @@ fn a_pending_transaction_is_restorable_after_the_service_restarts() {
         restarted.restore_transaction(&status.pending_transactions[0].transaction_id),
     );
 
-    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(service_state_of(&restored), running_automatic());
     assert_eq!(adapter.write_count(), 1);
     let records = FileJournal::new(&path, journal_key())
         .records()
@@ -1971,7 +2199,7 @@ fn a_transaction_journaled_before_its_write_is_marked_restored_after_a_restart()
 
     let restored = completed_change(domain.restore_transaction(&transaction_id));
 
-    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(service_state_of(&restored), running_automatic());
     assert_eq!(adapter.write_count(), 0);
     assert_eq!(
         adapter
@@ -1984,7 +2212,7 @@ fn a_transaction_journaled_before_its_write_is_marked_restored_after_a_restart()
         .expect("journal reads");
     assert_eq!(records[0].state, TransactionState::Restored);
     assert_eq!(
-        records[0].observed,
+        observed_service(&records[0]),
         Observation::observed(running_automatic())
     );
     assert!(completed_status(domain.recovery_status()).writes_permitted);
@@ -2078,7 +2306,7 @@ fn restore_recovers_a_partial_write_the_journal_observed() {
 
     let restored = completed_change(domain.restore_transaction(&transaction_id));
 
-    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(service_state_of(&restored), running_automatic());
     assert_eq!(
         adapter
             .service_state("DiagTrack")
@@ -2105,7 +2333,7 @@ fn restore_journals_restoring_before_the_rewrite() {
 
     blocking.release.wait();
     let restored = completed_change(handle.join().expect("restore thread must finish"));
-    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(service_state_of(&restored), running_automatic());
     assert_eq!(adapter.write_count(), 2);
     assert_eq!(
         adapter
@@ -2135,7 +2363,7 @@ fn restore_all_recovers_a_transaction_interrupted_after_restoring_was_journaled(
     let report = completed_report(domain.restore_all());
 
     assert_eq!(report.restored.len(), 1);
-    assert_eq!(report.restored[0].verified_state, running_automatic());
+    assert_eq!(service_state_of(&report.restored[0]), running_automatic());
     assert!(report.blocked.is_empty());
     assert_eq!(adapter.write_count(), 1);
     assert_eq!(
@@ -2302,7 +2530,7 @@ fn undo_refuses_a_verified_transaction_while_another_is_in_recovery() {
         domain.undo(&TransactionId::parse("tx-1").expect("transaction id is valid")),
     );
 
-    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(service_state_of(&restored), running_automatic());
     assert_eq!(adapter.write_count(), 2);
 }
 
@@ -2466,7 +2694,7 @@ fn restore_after_build_change_requires_consent_bound_to_the_current_build() {
         confirmed_build: 26100,
     }));
 
-    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(service_state_of(&restored), running_automatic());
     assert_eq!(adapter.write_count(), 2);
     assert_eq!(journal.snapshot()[0].state, TransactionState::Restored);
 }
@@ -2489,7 +2717,7 @@ fn restore_after_build_change_confirmation_restores_the_snapshot() {
         confirmed_build: 26100,
     }));
 
-    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(service_state_of(&restored), running_automatic());
     assert_eq!(adapter.write_count(), 2);
     assert_eq!(
         adapter
@@ -2535,7 +2763,7 @@ fn undo_verifies_without_writing_when_the_service_already_holds_the_snapshot() {
 
     let restored = completed_change(domain.undo(&change.transaction_id));
 
-    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(service_state_of(&restored), running_automatic());
     assert_eq!(adapter.write_count(), 1);
     assert_eq!(journal.snapshot()[0].state, TransactionState::Restored);
 }
@@ -2572,21 +2800,22 @@ fn undo_restores_delayed_auto_start_exactly() {
     let preview = completed_preview(domain.preview(&profile()));
     assert!(matches!(
         &preview.actions[0].observed,
-        Observation::Observed { value } if value.delayed_start
+        Observation::Observed { value: OperationSnapshot::Service { state } } if state.delayed_start
     ));
 
     let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
-    assert!(!change.verified_state.delayed_start);
+    assert!(!service_state_of(&change).delayed_start);
     let restored = completed_change(domain.undo(&change.transaction_id));
 
-    assert_eq!(restored.verified_state, original);
+    assert_eq!(service_state_of(&restored), original);
     assert_eq!(
         adapter
             .service_state("DiagTrack")
             .expect("service remains readable"),
         original
     );
-    assert_eq!(journal.snapshot()[0].snapshot.state, Some(original));
+    let records = journal.snapshot();
+    assert_eq!(recorded_service_snapshot(&records[0]).state, Some(original));
 }
 
 #[test]
@@ -2610,7 +2839,7 @@ fn a_timed_out_write_is_recoverable_instead_of_permanently_blocked() {
     adapter.set_write_mode(WriteMode::Apply);
     let restored = completed_change(domain.restore_transaction(&transaction_id));
 
-    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(service_state_of(&restored), running_automatic());
     assert!(completed_status(domain.recovery_status()).writes_permitted);
 }
 
@@ -2661,7 +2890,6 @@ fn apply_uses_the_applicable_action_when_the_first_action_is_a_no_op() {
     let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
 
     assert_eq!(change.action_id.as_str(), "sysmain-service");
-    assert_eq!(change.service, "SysMain");
     assert_eq!(adapter.write_count(), 1);
     assert_eq!(journal.snapshot().len(), 1);
 }
@@ -2775,7 +3003,9 @@ fn restore_refuses_a_journal_record_whose_snapshot_names_another_service() {
         running_automatic(),
         target_state(),
     );
-    record.snapshot.service = "WinDefend".to_owned();
+    if let JournalOperation::Service { snapshot, .. } = &mut record.operation {
+        snapshot.service = "WinDefend".to_owned();
+    }
     lock(&journal.records).push(record);
     let transaction_id = TransactionId::parse("tx-1").expect("transaction id is valid");
 
@@ -2789,4 +3019,582 @@ fn restore_refuses_a_journal_record_whose_snapshot_names_another_service() {
     );
     assert_eq!(adapter.write_count(), 0);
     assert_eq!(journal.snapshot()[0].state, TransactionState::Applying);
+}
+
+fn registry_setting() -> RegistrySettingId {
+    RegistrySettingId::ProvisionalDwordFixture
+}
+
+fn registry_target() -> RegistryData {
+    RegistryData::dword(0)
+}
+
+fn registry_prior() -> RegistryData {
+    RegistryData::dword(0x2a)
+}
+
+fn registry_domain(
+    adapter: FakeSystemAdapter,
+) -> (
+    DomainService<FakeSystemAdapter, RecordingJournal>,
+    RecordingJournal,
+) {
+    let journal = RecordingJournal::new(adapter.events());
+    let domain = DomainService::with_catalog(
+        adapter,
+        journal.clone(),
+        catalog_with(vec![catalog_registry_action(
+            "registry-fixture",
+            registry_setting(),
+            registry_target(),
+        )]),
+    );
+    (domain, journal)
+}
+
+#[test]
+fn preview_reports_the_registry_snapshot_and_applicability() {
+    let adapter = FakeSystemAdapter::new().with_registry(
+        registry_setting(),
+        RegistrySnapshot::present(registry_prior()),
+    );
+    let (domain, _journal) = registry_domain(adapter);
+
+    let preview = completed_preview(domain.preview(&profile()));
+
+    assert_eq!(preview.actions[0].disposition, Disposition::Applicable);
+    assert_eq!(preview.actions[0].reason, DispositionReason::TargetDiffers);
+    match &preview.actions[0].operation {
+        Operation::Registry { setting, target } => {
+            assert_eq!(*setting, registry_setting());
+            assert_eq!(*target, registry_target());
+        }
+        other => panic!("expected a registry operation, found {other:?}"),
+    }
+    assert_eq!(
+        preview.actions[0].observed,
+        Observation::observed(OperationSnapshot::Registry {
+            snapshot: RegistrySnapshot::present(registry_prior())
+        })
+    );
+}
+
+#[test]
+fn apply_journals_the_exact_registry_snapshot_before_writing() {
+    let adapter = FakeSystemAdapter::new().with_registry(
+        registry_setting(),
+        RegistrySnapshot::present(registry_prior()),
+    );
+    let events = adapter.events();
+    let (domain, journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+
+    let terminal = adapter
+        .registry_setting(registry_setting())
+        .expect("registry remains readable");
+    let log = lock(&events);
+    let append = log
+        .iter()
+        .position(|event| event == "journal:append")
+        .expect("journal append was recorded");
+    let write = log
+        .iter()
+        .position(|event| event == "registry-write:provisional-dword-fixture")
+        .expect("registry write was recorded");
+    assert!(
+        append < write,
+        "the journal must precede the registry write"
+    );
+    assert_eq!(
+        registry_snapshot_of(&change),
+        RegistrySnapshot::present(registry_target())
+    );
+    assert_eq!(adapter.registry_write_count(), 1);
+    let records = journal.snapshot();
+    assert_eq!(records[0].state, TransactionState::Verified);
+    let (snapshot, target) = recorded_registry(&records[0]);
+    assert_eq!(snapshot, RegistrySnapshot::present(registry_prior()));
+    assert_eq!(target, registry_target());
+    assert_eq!(terminal, RegistrySnapshot::present(registry_target()));
+}
+
+#[test]
+fn apply_records_an_absent_registry_snapshot_before_writing() {
+    let adapter =
+        FakeSystemAdapter::new().with_registry(registry_setting(), RegistrySnapshot::Absent);
+    let (domain, journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    completed_change(domain.apply(&preview.id, &consent(&preview)));
+
+    let records = journal.snapshot();
+    assert_eq!(records[0].state, TransactionState::Verified);
+    let (snapshot, target) = recorded_registry(&records[0]);
+    assert_eq!(snapshot, RegistrySnapshot::Absent);
+    assert_eq!(target, registry_target());
+    assert_eq!(
+        adapter.registry_setting(registry_setting()),
+        Ok(RegistrySnapshot::present(registry_target()))
+    );
+}
+
+#[test]
+fn preview_blocks_a_missing_registry_key_and_apply_writes_nothing() {
+    let adapter = FakeSystemAdapter::new();
+    let (domain, _journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    assert_eq!(preview.actions[0].disposition, Disposition::Blocked);
+    assert_eq!(
+        preview.actions[0].reason,
+        DispositionReason::RegistryKeyMissing
+    );
+    assert_eq!(
+        preview.actions[0].observed,
+        Observation::unavailable(ReadFailure::NotFound)
+    );
+
+    let outcome = domain.apply(&preview.id, &consent(&preview));
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Refused(Refusal::NoApplicableAction {
+            preview_id: preview.id.to_string()
+        })
+    );
+    assert_eq!(adapter.registry_write_count(), 0);
+}
+
+#[test]
+fn preview_reports_a_registry_read_failure_as_unknown_and_apply_writes_nothing() {
+    let adapter = FakeSystemAdapter::new()
+        .with_registry_failure(registry_setting(), ReadFailure::AccessDenied);
+    let (domain, _journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    assert_eq!(preview.actions[0].disposition, Disposition::Unknown);
+    assert_eq!(
+        preview.actions[0].reason,
+        DispositionReason::StateUnavailable
+    );
+
+    let outcome = domain.apply(&preview.id, &consent(&preview));
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Refused(Refusal::NoApplicableAction {
+            preview_id: preview.id.to_string()
+        })
+    );
+    assert_eq!(adapter.registry_write_count(), 0);
+}
+
+#[test]
+fn apply_refuses_when_the_registry_snapshot_changed_after_preview() {
+    let adapter = FakeSystemAdapter::new().with_registry(
+        registry_setting(),
+        RegistrySnapshot::present(registry_prior()),
+    );
+    let (domain, journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    adapter.set_registry(
+        registry_setting(),
+        RegistrySnapshot::present(RegistryData::dword(99)),
+    );
+    let outcome = domain.apply(&preview.id, &consent(&preview));
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Refused(Refusal::PreviewStateChanged {
+            preview_id: preview.id.to_string()
+        })
+    );
+    assert_eq!(adapter.registry_write_count(), 0);
+    assert!(journal.snapshot().is_empty());
+}
+
+#[test]
+fn apply_reports_recovery_required_when_the_registry_write_fails() {
+    let adapter = FakeSystemAdapter::new().with_registry(
+        registry_setting(),
+        RegistrySnapshot::present(registry_prior()),
+    );
+    adapter.set_registry_write_mode(WriteMode::Fail(WriteFailure::AccessDenied));
+    let (domain, journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let outcome = domain.apply(&preview.id, &consent(&preview));
+
+    assert!(matches!(outcome, CommandOutcome::RecoveryRequired(_)));
+    assert_eq!(adapter.registry_write_count(), 1);
+    assert_eq!(
+        adapter.registry_setting(registry_setting()),
+        Ok(RegistrySnapshot::present(registry_prior()))
+    );
+    let records = journal.snapshot();
+    assert_eq!(records[0].state, TransactionState::RecoveryRequired);
+    let observed = match &records[0].operation {
+        JournalOperation::Registry { observed, .. } => observed.clone(),
+        other => panic!("expected a registry record, found {other:?}"),
+    };
+    assert_eq!(
+        observed,
+        Observation::observed(RegistrySnapshot::present(registry_prior()))
+    );
+}
+
+#[test]
+fn apply_reports_recovery_required_when_the_registry_read_back_fails() {
+    let adapter = FakeSystemAdapter::new().with_registry(
+        registry_setting(),
+        RegistrySnapshot::present(registry_prior()),
+    );
+    adapter.fail_registry_reads_after_write(ReadFailure::AccessDenied);
+    let (domain, journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let outcome = domain.apply(&preview.id, &consent(&preview));
+
+    assert!(matches!(outcome, CommandOutcome::RecoveryRequired(_)));
+    let records = journal.snapshot();
+    assert_eq!(records[0].state, TransactionState::RecoveryRequired);
+    let observed = match &records[0].operation {
+        JournalOperation::Registry { observed, .. } => observed.clone(),
+        other => panic!("expected a registry record, found {other:?}"),
+    };
+    assert_eq!(
+        observed,
+        Observation::unavailable(ReadFailure::AccessDenied)
+    );
+}
+
+#[test]
+fn apply_reports_recovery_required_when_the_registry_read_back_differs() {
+    let adapter = FakeSystemAdapter::new().with_registry(
+        registry_setting(),
+        RegistrySnapshot::present(registry_prior()),
+    );
+    adapter.set_registry_write_mode(WriteMode::Ignore);
+    let (domain, journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let outcome = domain.apply(&preview.id, &consent(&preview));
+
+    assert!(matches!(outcome, CommandOutcome::RecoveryRequired(_)));
+    assert_eq!(
+        journal.snapshot()[0].state,
+        TransactionState::RecoveryRequired
+    );
+}
+
+#[test]
+fn undo_restores_the_exact_prior_registry_type_and_bytes() {
+    let prior = RegistryData {
+        value_type: RegistryValueType::Binary,
+        bytes: vec![0x00, 0xff, 0x10, 0x00, 0x7f],
+    };
+    let adapter = FakeSystemAdapter::new()
+        .with_registry(registry_setting(), RegistrySnapshot::present(prior.clone()));
+    let (domain, journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    let restored = completed_change(domain.undo(&change.transaction_id));
+
+    assert_eq!(
+        registry_snapshot_of(&restored),
+        RegistrySnapshot::present(prior.clone())
+    );
+    assert_eq!(
+        adapter.registry_setting(registry_setting()),
+        Ok(RegistrySnapshot::present(prior))
+    );
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Restored);
+    assert_eq!(
+        adapter.registry_writes(),
+        vec![
+            RegistryWrite::Set {
+                setting: registry_setting(),
+                value: registry_target()
+            },
+            RegistryWrite::Set {
+                setting: registry_setting(),
+                value: RegistryData {
+                    value_type: RegistryValueType::Binary,
+                    bytes: vec![0x00, 0xff, 0x10, 0x00, 0x7f]
+                }
+            }
+        ]
+    );
+}
+
+#[test]
+fn undo_deletes_the_value_when_the_snapshot_was_absent() {
+    let adapter =
+        FakeSystemAdapter::new().with_registry(registry_setting(), RegistrySnapshot::Absent);
+    let (domain, journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    let restored = completed_change(domain.undo(&change.transaction_id));
+
+    assert_eq!(registry_snapshot_of(&restored), RegistrySnapshot::Absent);
+    assert_eq!(
+        adapter.registry_setting(registry_setting()),
+        Ok(RegistrySnapshot::Absent)
+    );
+    assert_eq!(
+        adapter.registry_writes(),
+        vec![
+            RegistryWrite::Set {
+                setting: registry_setting(),
+                value: registry_target()
+            },
+            RegistryWrite::Delete {
+                setting: registry_setting()
+            }
+        ]
+    );
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Restored);
+}
+
+#[test]
+fn undo_refuses_a_registry_state_that_matches_neither_snapshot_nor_target() {
+    let adapter = FakeSystemAdapter::new().with_registry(
+        registry_setting(),
+        RegistrySnapshot::present(registry_prior()),
+    );
+    let (domain, _journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    adapter.set_registry(
+        registry_setting(),
+        RegistrySnapshot::present(RegistryData::dword(99)),
+    );
+    let writes_before = adapter.registry_write_count();
+    let outcome = domain.undo(&change.transaction_id);
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Refused(Refusal::RegistryRestoreConflict {
+            transaction_id: change.transaction_id.to_string(),
+            expected: RegistrySnapshot::present(registry_prior()),
+            current: RegistrySnapshot::present(RegistryData::dword(99))
+        })
+    );
+    assert_eq!(adapter.registry_write_count(), writes_before);
+}
+
+#[test]
+fn undo_reports_recovery_required_when_the_registry_delete_fails() {
+    let adapter =
+        FakeSystemAdapter::new().with_registry(registry_setting(), RegistrySnapshot::Absent);
+    let (domain, journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    adapter.set_registry_delete_mode(WriteMode::Fail(WriteFailure::AccessDenied));
+    let outcome = domain.undo(&change.transaction_id);
+
+    assert!(matches!(outcome, CommandOutcome::RecoveryRequired(_)));
+    assert_eq!(
+        journal.snapshot()[0].state,
+        TransactionState::RecoveryRequired
+    );
+    assert_eq!(
+        adapter.registry_setting(registry_setting()),
+        Ok(RegistrySnapshot::present(registry_target()))
+    );
+}
+
+#[test]
+fn undo_reports_recovery_required_when_the_registry_restore_cannot_be_verified() {
+    let adapter = FakeSystemAdapter::new().with_registry(
+        registry_setting(),
+        RegistrySnapshot::present(registry_prior()),
+    );
+    let (domain, journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    adapter.set_registry_write_mode(WriteMode::Ignore);
+    let outcome = domain.undo(&change.transaction_id);
+
+    assert!(matches!(outcome, CommandOutcome::RecoveryRequired(_)));
+    assert_eq!(
+        journal.snapshot()[0].state,
+        TransactionState::RecoveryRequired
+    );
+    assert_eq!(
+        adapter.registry_setting(registry_setting()),
+        Ok(RegistrySnapshot::present(registry_target()))
+    );
+}
+
+#[test]
+fn undo_reports_recovery_required_when_the_registry_read_back_fails() {
+    let adapter = FakeSystemAdapter::new().with_registry(
+        registry_setting(),
+        RegistrySnapshot::present(registry_prior()),
+    );
+    let (domain, journal) = registry_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    adapter.fail_registry_reads_after_write(ReadFailure::AccessDenied);
+    let outcome = domain.undo(&change.transaction_id);
+
+    assert!(matches!(outcome, CommandOutcome::RecoveryRequired(_)));
+    assert_eq!(
+        journal.snapshot()[0].state,
+        TransactionState::RecoveryRequired
+    );
+}
+
+#[test]
+fn an_unknown_registry_setting_id_cannot_enter_the_domain() {
+    assert!(serde_json::from_str::<RegistrySettingId>("\"not-reviewed\"").is_err());
+    assert!(
+        serde_json::from_value::<Operation>(serde_json::json!({
+            "kind": "registry",
+            "setting": "not-reviewed",
+            "target": { "value_type": "dword", "bytes": [0, 0, 0, 0] }
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn undo_refuses_a_registry_build_change_without_confirmation_and_writes_nothing() {
+    let adapter = FakeSystemAdapter::new().with_registry(
+        registry_setting(),
+        RegistrySnapshot::present(registry_target()),
+    );
+    let (domain, journal) = registry_domain(adapter.clone());
+    journal
+        .append(journaled_registry_transaction(
+            "tx-1",
+            registry_setting(),
+            RegistrySnapshot::present(registry_prior()),
+            registry_target(),
+            TransactionState::RecoveryRequired,
+            RegistrySnapshot::present(registry_target()),
+        ))
+        .expect("pending registry record is journaled");
+    adapter.set_version(WindowsVersion {
+        major: 10,
+        minor: 0,
+        build: 26100,
+        product_type: WindowsProductType::Workstation,
+    });
+    let transaction_id = TransactionId::parse("tx-1").expect("transaction id is valid");
+
+    let outcome = domain.undo(&transaction_id);
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Refused(Refusal::RegistryWindowsBuildChanged {
+            plan: RegistryRestorePlan {
+                transaction_id: transaction_id.clone(),
+                setting: registry_setting(),
+                recorded_windows: WindowsVersion {
+                    major: 10,
+                    minor: 0,
+                    build: 22631,
+                    product_type: WindowsProductType::Workstation,
+                },
+                current_windows: WindowsVersion {
+                    major: 10,
+                    minor: 0,
+                    build: 26100,
+                    product_type: WindowsProductType::Workstation,
+                },
+                snapshot: RegistrySnapshot::present(registry_prior()),
+                current: Some(RegistrySnapshot::present(registry_target())),
+            }
+        })
+    );
+    assert_eq!(adapter.registry_write_count(), 0);
+    assert_eq!(
+        journal.snapshot()[0].state,
+        TransactionState::RecoveryRequired
+    );
+}
+
+#[test]
+fn restore_after_a_confirmed_registry_build_change_restores_the_snapshot() {
+    let adapter = FakeSystemAdapter::new().with_registry(
+        registry_setting(),
+        RegistrySnapshot::present(registry_target()),
+    );
+    let (domain, journal) = registry_domain(adapter.clone());
+    journal
+        .append(journaled_registry_transaction(
+            "tx-1",
+            registry_setting(),
+            RegistrySnapshot::present(registry_prior()),
+            registry_target(),
+            TransactionState::RecoveryRequired,
+            RegistrySnapshot::present(registry_target()),
+        ))
+        .expect("pending registry record is journaled");
+    adapter.set_version(WindowsVersion {
+        major: 10,
+        minor: 0,
+        build: 26100,
+        product_type: WindowsProductType::Workstation,
+    });
+    let transaction_id = TransactionId::parse("tx-1").expect("transaction id is valid");
+
+    let restored = completed_change(domain.restore_after_build_change(&BuildChangeConfirmation {
+        transaction_id: transaction_id.clone(),
+        confirmed_build: 26100,
+    }));
+
+    assert_eq!(
+        registry_snapshot_of(&restored),
+        RegistrySnapshot::present(registry_prior())
+    );
+    assert_eq!(
+        adapter.registry_setting(registry_setting()),
+        Ok(RegistrySnapshot::present(registry_prior()))
+    );
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Restored);
+}
+
+#[test]
+fn restore_restores_a_pending_registry_transaction() {
+    let adapter = FakeSystemAdapter::new().with_registry(
+        registry_setting(),
+        RegistrySnapshot::present(registry_target()),
+    );
+    let (domain, journal) = registry_domain(adapter.clone());
+    journal
+        .append(journaled_registry_transaction(
+            "tx-1",
+            registry_setting(),
+            RegistrySnapshot::present(registry_prior()),
+            registry_target(),
+            TransactionState::RecoveryRequired,
+            RegistrySnapshot::present(registry_target()),
+        ))
+        .expect("pending registry record is journaled");
+    let transaction_id = TransactionId::parse("tx-1").expect("transaction id is valid");
+
+    let restored = completed_change(domain.restore_transaction(&transaction_id));
+
+    assert_eq!(
+        registry_snapshot_of(&restored),
+        RegistrySnapshot::present(registry_prior())
+    );
+    assert_eq!(
+        adapter.registry_setting(registry_setting()),
+        Ok(RegistrySnapshot::present(registry_prior()))
+    );
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Restored);
+    assert!(completed_status(domain.recovery_status()).writes_permitted);
 }

@@ -10,10 +10,11 @@ use optimi_domain::journal::{
     ClearedHistory, JournalError, JournalRecord, JournalStore, ReadOnlyJournal,
 };
 use optimi_domain::model::{
-    ActivePowerPlan, AntiCheatState, Observation, Preview, ReadFailure, ServiceRunState,
-    ServiceStartType, ServiceState, VerifiedChange, WindowsIdentity, WindowsProductType,
-    WindowsVersion, WriteFailure,
+    ActivePowerPlan, AntiCheatState, Observation, Operation, OperationSnapshot, Preview,
+    ReadFailure, ServiceRunState, ServiceStartType, ServiceState, VerifiedChange, WindowsIdentity,
+    WindowsProductType, WindowsVersion, WriteFailure,
 };
+use optimi_domain::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 use optimi_ez::session::{Session, UiOutcome};
 use optimi_ipc::client::{TransportError, WorkerClient, WorkerTransport};
 use optimi_ipc::{Command, PROTOCOL_VERSION, Response, ResponseBody};
@@ -120,6 +121,29 @@ impl SystemAdapter for FakeAdapter {
     fn write_service_state(&self, _: &str, _: ServiceState) -> Result<(), WriteFailure> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         Err(WriteFailure::AccessDenied)
+    }
+
+    fn registry_setting(&self, _: RegistrySettingId) -> Result<RegistrySnapshot, ReadFailure> {
+        Err(ReadFailure::NotFound)
+    }
+
+    fn write_registry_setting(
+        &self,
+        _: RegistrySettingId,
+        _: &RegistryData,
+    ) -> Result<(), WriteFailure> {
+        Err(WriteFailure::NotFound)
+    }
+
+    fn delete_registry_setting(&self, _: RegistrySettingId) -> Result<(), WriteFailure> {
+        Err(WriteFailure::NotFound)
+    }
+}
+
+fn preview_target(action: &optimi_domain::model::ActionPreview) -> ServiceState {
+    match &action.operation {
+        Operation::Service { target, .. } => *target,
+        other => panic!("expected a service operation, found {other:?}"),
     }
 }
 
@@ -330,8 +354,9 @@ fn apply_hands_the_reviewed_preview_to_the_worker_and_never_writes_locally() {
     let change = VerifiedChange {
         transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
         action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
-        service: "DiagTrack".to_owned(),
-        verified_state: worker_preview.actions[0].target,
+        operation: OperationSnapshot::Service {
+            state: preview_target(&worker_preview.actions[0]),
+        },
     };
     harness
         .script
@@ -495,7 +520,9 @@ fn the_session_builds_the_same_catalog_preview_the_domain_exposes() {
     assert_eq!(actual.actions, expected.actions);
     assert_eq!(
         actual.actions[0].observed,
-        Observation::observed(FakeAdapter::running())
+        Observation::observed(OperationSnapshot::Service {
+            state: FakeAdapter::running()
+        })
     );
     assert_eq!(Catalog::embedded().version, expected.catalog_version);
 }
@@ -512,8 +539,9 @@ fn closing_the_session_closes_the_worker_connection() {
     let change = VerifiedChange {
         transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
         action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
-        service: "DiagTrack".to_owned(),
-        verified_state: worker_preview.actions[0].target,
+        operation: OperationSnapshot::Service {
+            state: preview_target(&worker_preview.actions[0]),
+        },
     };
     harness.script.push(preview_reply(worker_preview, 1));
     harness.script.push(apply_reply(change, 2));

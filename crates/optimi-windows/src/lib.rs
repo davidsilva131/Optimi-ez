@@ -1,5 +1,6 @@
 pub mod journal;
 pub mod journal_key;
+mod registry;
 mod security;
 
 use std::mem::size_of;
@@ -10,6 +11,7 @@ use optimi_domain::model::{
     ActivePowerPlan, AntiCheatState, ReadFailure, ServiceRunState, ServiceStartType, ServiceState,
     WindowsIdentity, WindowsProductType, WindowsVersion, WriteFailure,
 };
+use optimi_domain::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_SUCCESS, HLOCAL, LocalFree};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -172,6 +174,33 @@ impl SystemAdapter for WindowsSystemAdapter {
             let _ = CloseServiceHandle(manager);
         }
         result
+    }
+
+    fn registry_setting(
+        &self,
+        setting: RegistrySettingId,
+    ) -> Result<RegistrySnapshot, ReadFailure> {
+        let definition = setting.definition();
+        registry::read(definition.hive, definition.key_path, definition.value_name)
+    }
+
+    fn write_registry_setting(
+        &self,
+        setting: RegistrySettingId,
+        value: &RegistryData,
+    ) -> Result<(), WriteFailure> {
+        let definition = setting.definition();
+        registry::write(
+            definition.hive,
+            definition.key_path,
+            definition.value_name,
+            value,
+        )
+    }
+
+    fn delete_registry_setting(&self, setting: RegistrySettingId) -> Result<(), WriteFailure> {
+        let definition = setting.definition();
+        registry::delete(definition.hive, definition.key_path, definition.value_name)
     }
 }
 

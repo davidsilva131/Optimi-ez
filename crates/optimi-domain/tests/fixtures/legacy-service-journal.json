@@ -1,0 +1,43 @@
+[
+  {
+    "record": {
+      "transaction_id": "tx-legacy",
+      "action_id": "diagtrack-privacy",
+      "service": "DiagTrack",
+      "snapshot": {
+        "service": "DiagTrack",
+        "existed": true,
+        "state": {
+          "run_state": "running",
+          "start_type": "automatic",
+          "delayed_start": true
+        }
+      },
+      "target": {
+        "run_state": "stopped",
+        "start_type": "disabled",
+        "delayed_start": false
+      },
+      "windows_version": {
+        "major": 10,
+        "minor": 0,
+        "build": 22631,
+        "product_type": "workstation"
+      },
+      "interactive_identity": {
+        "account": "player",
+        "domain": "TEST"
+      },
+      "state": "applying",
+      "observed": {
+        "state": "observed",
+        "value": {
+          "run_state": "running",
+          "start_type": "automatic",
+          "delayed_start": true
+        }
+      }
+    },
+    "mac": "1075fd86b17cb0b937bacb388e9590dc48702c7985f94ae287f1b6419a98cb39"
+  }
+]

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::id::{ActionId, PreviewId, ProfileId, TransactionId};
+use crate::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +147,13 @@ impl<T> Observation<T> {
     pub fn unavailable(failure: ReadFailure) -> Self {
         Self::Unavailable { failure }
     }
+
+    pub fn map<U>(self, map: impl FnOnce(T) -> U) -> Observation<U> {
+        match self {
+            Self::Observed { value } => Observation::Observed { value: map(value) },
+            Self::Unavailable { failure } => Observation::Unavailable { failure },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,16 +181,48 @@ pub enum DispositionReason {
     StateUnavailable,
     UnsupportedWindowsVersion,
     PlatformUnknown,
+    RegistryKeyMissing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Operation {
+    Service {
+        service: String,
+        target: ServiceState,
+    },
+    Registry {
+        setting: RegistrySettingId,
+        target: RegistryData,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OperationSnapshot {
+    Service { state: ServiceState },
+    Registry { snapshot: RegistrySnapshot },
+}
+
+impl From<ServiceState> for OperationSnapshot {
+    fn from(state: ServiceState) -> Self {
+        Self::Service { state }
+    }
+}
+
+impl From<RegistrySnapshot> for OperationSnapshot {
+    fn from(snapshot: RegistrySnapshot) -> Self {
+        Self::Registry { snapshot }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionPreview {
     pub action_id: ActionId,
-    pub service: String,
     pub risk: Risk,
     pub evidence: Evidence,
-    pub target: ServiceState,
-    pub observed: Observation<ServiceState>,
+    pub operation: Operation,
+    pub observed: Observation<OperationSnapshot>,
     pub disposition: Disposition,
     pub reason: DispositionReason,
 }
@@ -210,6 +250,5 @@ pub struct ServiceSnapshot {
 pub struct VerifiedChange {
     pub transaction_id: TransactionId,
     pub action_id: ActionId,
-    pub service: String,
-    pub verified_state: ServiceState,
+    pub operation: OperationSnapshot,
 }
