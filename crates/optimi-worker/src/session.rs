@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use optimi_ipc::AdmissionRefusal;
 use optimi_ipc::identity::ClientIdentity;
 
 #[derive(Debug, Clone)]
@@ -21,18 +22,18 @@ impl SessionPolicy {
         }
     }
 
-    pub fn authorize(&self, client: ClientIdentity) -> Option<Session> {
+    pub fn authorize(&self, client: ClientIdentity) -> Result<Session, AdmissionRefusal> {
         if client.process.creation_time >= self.started_at {
-            return None;
+            return Err(AdmissionRefusal::LaunchedAfterWorker);
         }
         if !client
             .image
             .to_string_lossy()
             .eq_ignore_ascii_case(&self.executable)
         {
-            return None;
+            return Err(AdmissionRefusal::ForeignImage);
         }
-        Some(Session { client })
+        Ok(Session { client })
     }
 }
 

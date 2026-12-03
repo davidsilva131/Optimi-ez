@@ -8,7 +8,7 @@ mod run;
 pub mod session;
 
 pub use config::{Config, ConfigError};
-pub use dispatch::{WorkerCommands, dispatch};
+pub use dispatch::{WorkerCommands, admission_rejection, dispatch};
 #[cfg(windows)]
 pub use session::{Session, SessionPolicy};
 

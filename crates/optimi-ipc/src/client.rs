@@ -261,7 +261,8 @@ impl<T: WorkerTransport> WorkerClient<T> {
                 return Err(WorkerError::Protocol(error));
             }
         };
-        if response.request_id != request_id {
+        let rejected = matches!(&response.body, ResponseBody::Rejected(_));
+        if response.request_id != request_id && !(rejected && response.request_id == 0) {
             self.close_session();
             return Err(WorkerError::UnexpectedReply);
         }

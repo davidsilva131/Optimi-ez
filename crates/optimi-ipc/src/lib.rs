@@ -105,6 +105,24 @@ pub enum ResponseBody {
     Rejected(ProtocolError),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionRefusal {
+    PeerIdentityUnreadable,
+    ForeignImage,
+    LaunchedAfterWorker,
+}
+
+impl AdmissionRefusal {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::PeerIdentityUnreadable => "peer_identity_unreadable",
+            Self::ForeignImage => "foreign_image",
+            Self::LaunchedAfterWorker => "launched_after_worker",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "error", rename_all = "snake_case")]
 pub enum ProtocolError {
@@ -112,6 +130,7 @@ pub enum ProtocolError {
     FrameTooLarge { limit: usize },
     Malformed,
     UnsupportedVersion { found: u16, supported: u16 },
+    AdmissionRefused { reason: AdmissionRefusal },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +167,20 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
         });
     }
     Ok(request)
+}
+
+#[derive(Deserialize)]
+struct RequestIdentifier {
+    request_id: u64,
+}
+
+pub fn request_id_of(frame: &[u8]) -> Option<u64> {
+    if frame.len() <= FRAME_LENGTH_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<RequestIdentifier>(&frame[FRAME_LENGTH_BYTES..])
+        .ok()
+        .map(|request| request.request_id)
 }
 
 pub fn encode_response(response: &Response) -> Result<Vec<u8>, ProtocolError> {

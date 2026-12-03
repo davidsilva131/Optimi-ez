@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::io::Write;
 use std::mem::size_of;
 use std::os::windows::io::FromRawHandle;
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::PCWSTR;
 
 use crate::client::{TransportError, WorkerTransport};
-use crate::{PIPE_NAME_NONCE_BYTES, pipe_name, read_frame, write_frame};
+use crate::{PIPE_NAME_NONCE_BYTES, pipe_name, read_frame};
 
 const CONNECT_ATTEMPTS: usize = 200;
 const CONNECT_INTERVAL: Duration = Duration::from_millis(50);
@@ -60,7 +61,8 @@ impl WorkerTransport for PipeTransport {
 
     fn exchange(&mut self, frame: &[u8]) -> Result<Vec<u8>, TransportError> {
         let result = match self.connection.as_mut() {
-            Some(connection) => write_frame(connection, frame)
+            Some(connection) => connection
+                .write_all(frame)
                 .map_err(|_| TransportError::Disconnected)
                 .and_then(|()| read_frame(connection).map_err(|_| TransportError::Disconnected)),
             None => Err(TransportError::Unavailable),

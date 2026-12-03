@@ -7,7 +7,8 @@ use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, JournalStore};
 use optimi_domain::model::{Preview, VerifiedChange};
 use optimi_ipc::{
-    Command, PROTOCOL_VERSION, Request, Response, ResponseBody, decode_request, encode_response,
+    AdmissionRefusal, Command, PROTOCOL_VERSION, Request, Response, ResponseBody, decode_request,
+    encode_response, request_id_of,
 };
 
 pub trait WorkerCommands {
@@ -96,7 +97,10 @@ impl<A: SystemAdapter, J: JournalStore> WorkerCommands for DomainService<A, J> {
 pub fn dispatch<C: WorkerCommands>(commands: &C, frame: &[u8]) -> Vec<u8> {
     let (request_id, body) = match decode_request(frame) {
         Ok(request) => (request.request_id, handle(commands, request)),
-        Err(error) => (0, ResponseBody::Rejected(error)),
+        Err(error) => (
+            request_id_of(frame).unwrap_or(0),
+            ResponseBody::Rejected(error),
+        ),
     };
     encode(Response {
         protocol_version: PROTOCOL_VERSION,
@@ -111,6 +115,10 @@ pub fn rejection(error: optimi_ipc::ProtocolError) -> Vec<u8> {
         request_id: 0,
         body: ResponseBody::Rejected(error),
     })
+}
+
+pub fn admission_rejection(reason: AdmissionRefusal) -> Vec<u8> {
+    rejection(optimi_ipc::ProtocolError::AdmissionRefused { reason })
 }
 
 fn encode(response: Response) -> Vec<u8> {
