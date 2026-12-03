@@ -13,7 +13,7 @@ setting = "game-dvr-historical-capture"
 target = 0
 
 [actions.evidence]
-source = "Microsoft Learn: AppCaptureSettings.IsHistoricalCaptureEnabled; ElevenForum Game DVR tutorial; Windows 11 build 26300.9974 local binary review"
+source = "Microsoft Learn: AppCaptureSettings.IsHistoricalCaptureEnabled (UWP API reference); Windows 11 build 26300.9974 local binary review of bcastdvruserservice.dll"
 url = "https://learn.microsoft.com/en-us/uwp/api/windows.media.capture.appcapturesettings.ishistoricalcaptureenabled?view=winrt-26100"
 date = "2026-12-03"
 measurement_status = "not_measured"
