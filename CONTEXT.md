@@ -8,6 +8,14 @@ Optimi-ez organizes explicit, reversible Windows changes into game-specific prof
 A named selection of references to catalog actions for a game or use case. A game profile inherits from a shared base profile; a custom profile can select only actions from the closed catalog.
 _Avoid_: preset, tweak pack.
 
+**Active Profile**:
+The one Profile that owns the app's managed changes. A Profile can be partially applied; its status shows the Actions that remain changed or unresolved.
+_Avoid_: selected Profile (when referring to managed system state).
+
+**Profile Run**:
+One attempt to apply a Profile or switch to another Profile, with results tracked separately for each Action.
+_Avoid_: batch transaction.
+
 **Base Profile**:
 A shared profile named `competitive` or `story` from which a game profile inherits.
 _Avoid_: global profile, template (when referring to either named base profile).
@@ -46,9 +54,21 @@ _Avoid_: implicit acceptance, auto-apply.
 An exact record of the prior values of the fields an action will change, retained to verify and restore that change.
 _Avoid_: restore point, approximate backup.
 
+**Managed Change**:
+A Windows change recorded by an Apply Transaction that remains the app's responsibility until it is verified restored or explicitly abandoned.
+_Avoid_: unmanaged setting.
+
 **Apply Transaction**:
-A recorded sequence that applies a profile action by action and retains the relevant prior state, Windows build, and verification result for each change. Switching profiles requires verifying restoration of the previous profile first.
-_Avoid_: unjournaled batch, automatic profile switch.
+A record of one Action's apply attempt, including its exact prior Snapshot, target, and verification result. A Profile Run may reference many transactions, but each transaction covers one Action.
+_Avoid_: profile transaction, unjournaled batch.
+
+**Profile Switch**:
+A transition that restores and verifies every managed change from the active Profile before it applies a different Profile. The switch is complete only after both stages verify.
+_Avoid_: profile overwrite.
+
+**Restore All**:
+A consented request to restore every managed change to its captured Snapshot and report verification per Action. It does not resolve pending recovery.
+_Avoid_: pending-recovery restore.
 
 **Recovery Required**:
 A state in which a transaction cannot be considered verified or restored. It prevents new changes until recovery is resolved.
