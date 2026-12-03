@@ -160,3 +160,39 @@ fn worker_executable() -> Result<PathBuf, Box<dyn std::error::Error>> {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+#[cfg(test)]
+mod tests {
+    const APP_MANIFEST: &str = include_str!("../app.manifest");
+
+    fn dependency_block(manifest: &str) -> &str {
+        let open = "<dependency>";
+        let start = manifest
+            .find(open)
+            .expect("app.manifest must declare a dependency")
+            + open.len();
+        let remainder = &manifest[start..];
+        let end = remainder
+            .find("</dependency>")
+            .expect("the dependency element must be closed");
+        &remainder[..end]
+    }
+
+    #[test]
+    fn app_manifest_declares_common_controls_v6() {
+        let dependency = dependency_block(APP_MANIFEST);
+        for attribute in [
+            r#"type="win32""#,
+            r#"name="Microsoft.Windows.Common-Controls""#,
+            r#"version="6.0.0.0""#,
+            r#"processorArchitecture="*""#,
+            r#"publicKeyToken="6595b64144ccf1df""#,
+            r#"language="*""#,
+        ] {
+            assert!(
+                dependency.contains(attribute),
+                "the Common Controls dependency is missing {attribute}"
+            );
+        }
+    }
+}
