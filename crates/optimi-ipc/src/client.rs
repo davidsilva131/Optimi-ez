@@ -3,13 +3,14 @@ use std::fmt;
 use optimi_domain::command::{
     AbandonedTransaction, CommandOutcome, Consent, RecoveryStatus, Refusal, RestoreReport,
 };
-use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{Preview, VerifiedChange};
 
 use crate::{
-    AbandonRequest, ApplyRequest, Command, PROTOCOL_VERSION, PreviewRequest, ProtocolError,
-    Request, ResponseBody, RestoreTransactionRequest, UndoRequest, decode_response, encode_request,
+    AbandonRequest, ApplyRequest, Command, PROTOCOL_VERSION, PreviewActionRequest, PreviewRequest,
+    ProtocolError, Request, ResponseBody, RestoreTransactionRequest, UndoRequest, decode_response,
+    encode_request,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +97,20 @@ impl<T: WorkerTransport> WorkerClient<T> {
         }
     }
 
+    pub fn preview_action(
+        &mut self,
+        profile_id: &ProfileId,
+        action_id: &ActionId,
+    ) -> Result<CommandOutcome<Preview>, WorkerError> {
+        match self.send(Command::PreviewAction(PreviewActionRequest {
+            profile_id: profile_id.clone(),
+            action_id: action_id.clone(),
+        }))? {
+            ResponseBody::Preview(outcome) => Ok(outcome),
+            _ => Err(self.unexpected_reply()),
+        }
+    }
+
     pub fn apply(
         &mut self,
         preview_id: &PreviewId,
@@ -120,6 +135,27 @@ impl<T: WorkerTransport> WorkerClient<T> {
             _ => return Err(WorkerError::UnexpectedReply),
         };
         if !matches_review(&fresh, reviewed) {
+            return Ok(CommandOutcome::Refused(Refusal::PreviewStateChanged {
+                preview_id: reviewed.id.to_string(),
+            }));
+        }
+        let consent = Consent {
+            preview_id: fresh.id.clone(),
+        };
+        self.apply(&fresh.id, &consent)
+    }
+
+    pub fn apply_action_reviewed(
+        &mut self,
+        reviewed: &Preview,
+        action_id: &ActionId,
+    ) -> Result<CommandOutcome<VerifiedChange>, WorkerError> {
+        let fresh = match self.preview_action(&reviewed.profile_id, action_id)? {
+            CommandOutcome::Completed(preview) => preview,
+            CommandOutcome::Refused(refusal) => return Err(WorkerError::PreviewRefused(refusal)),
+            _ => return Err(WorkerError::UnexpectedReply),
+        };
+        if !matches_action_review(&fresh, reviewed, action_id) {
             return Ok(CommandOutcome::Refused(Refusal::PreviewStateChanged {
                 preview_id: reviewed.id.to_string(),
             }));
@@ -247,11 +283,29 @@ impl<T: WorkerTransport> WorkerClient<T> {
 }
 
 fn matches_review(fresh: &Preview, reviewed: &Preview) -> bool {
+    same_review_context(fresh, reviewed) && fresh.actions == reviewed.actions
+}
+
+fn matches_action_review(fresh: &Preview, reviewed: &Preview, action_id: &ActionId) -> bool {
+    let Some(reviewed_action) = reviewed
+        .actions
+        .iter()
+        .find(|action| &action.action_id == action_id)
+    else {
+        return false;
+    };
+    same_review_context(fresh, reviewed)
+        && matches!(
+            fresh.actions.as_slice(),
+            [action] if action == reviewed_action
+        )
+}
+
+fn same_review_context(fresh: &Preview, reviewed: &Preview) -> bool {
     fresh.profile_id == reviewed.profile_id
         && fresh.catalog_version == reviewed.catalog_version
         && fresh.platform == reviewed.platform
         && fresh.windows_version == reviewed.windows_version
         && fresh.interactive_identity == reviewed.interactive_identity
         && fresh.active_power_plan == reviewed.active_power_plan
-        && fresh.actions == reviewed.actions
 }

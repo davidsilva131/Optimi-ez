@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::catalog::Catalog;
-use optimi_domain::command::{CommandOutcome, Consent, DomainService, Refusal};
+use optimi_domain::command::{ActionConsent, CommandOutcome, Consent, DomainService, Refusal};
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{
     ClearedHistory, JournalError, JournalRecord, JournalStore, ReadOnlyJournal,
@@ -17,7 +17,7 @@ use optimi_domain::model::{
 use optimi_domain::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 use optimi_ez::session::{Session, UiOutcome};
 use optimi_ipc::client::{TransportError, WorkerClient, WorkerTransport};
-use optimi_ipc::{Command, PROTOCOL_VERSION, Response, ResponseBody};
+use optimi_ipc::{Command, PROTOCOL_VERSION, PreviewActionRequest, Response, ResponseBody};
 
 #[derive(Clone, Default)]
 struct SharedJournal(Arc<Mutex<Vec<JournalRecord>>>);
@@ -393,6 +393,145 @@ fn apply_hands_the_reviewed_preview_to_the_worker_and_never_writes_locally() {
             }
         })
     );
+}
+
+#[test]
+fn apply_action_reviews_only_the_chosen_action_with_the_worker_and_never_writes_locally() {
+    let mut harness = harness(Ok(()));
+    let reviewed = match harness.session.preview(&profile()) {
+        CommandOutcome::Completed(preview) => preview,
+        other => panic!("preview must complete, found {other:?}"),
+    };
+    let action_id = ActionId::parse("diagtrack-privacy").expect("action id is valid");
+    let reviewed_action = reviewed
+        .actions
+        .iter()
+        .find(|action| action.action_id == action_id)
+        .expect("the competitive profile carries the DiagTrack action")
+        .clone();
+    let mut scoped = reviewed.clone();
+    scoped.id = PreviewId::parse("preview-2").expect("preview id is valid");
+    scoped.actions = vec![reviewed_action];
+    let change = VerifiedChange {
+        transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
+        action_id: action_id.clone(),
+        operation: OperationSnapshot::Service {
+            state: preview_target(&scoped.actions[0]),
+        },
+    };
+    harness.script.push(preview_reply(scoped.clone(), 1));
+    harness.script.push(apply_reply(change.clone(), 2));
+
+    let outcome = harness.session.apply_action(
+        &reviewed.id,
+        &ActionConsent {
+            preview_id: reviewed.id.clone(),
+            action_id: action_id.clone(),
+        },
+    );
+
+    assert_eq!(outcome, UiOutcome::Completed(change));
+    assert_eq!(harness.writes.load(Ordering::SeqCst), 0);
+    assert!(harness.journal.read().is_empty());
+    assert_eq!(
+        harness.script.log.commands(),
+        vec![
+            Command::PreviewAction(PreviewActionRequest {
+                profile_id: profile(),
+                action_id,
+            }),
+            Command::Apply(optimi_ipc::ApplyRequest {
+                preview_id: scoped.id.clone(),
+                consent: Consent {
+                    preview_id: scoped.id.clone(),
+                },
+            }),
+        ]
+    );
+}
+
+#[test]
+fn per_action_consent_for_another_preview_is_refused_before_the_worker_is_contacted() {
+    let mut harness = harness(Ok(()));
+    let reviewed = match harness.session.preview(&profile()) {
+        CommandOutcome::Completed(preview) => preview,
+        other => panic!("preview must complete, found {other:?}"),
+    };
+    let action_id = ActionId::parse("diagtrack-privacy").expect("action id is valid");
+
+    let outcome = harness.session.apply_action(
+        &reviewed.id,
+        &ActionConsent {
+            preview_id: PreviewId::parse("preview-2").expect("preview id is valid"),
+            action_id,
+        },
+    );
+
+    assert_eq!(outcome, UiOutcome::Refused(Refusal::ConsentMismatch));
+    assert_eq!(harness.script.log.read().starts, 0);
+    assert!(harness.script.log.read().frames.is_empty());
+}
+
+#[test]
+fn per_action_consent_for_an_action_outside_the_preview_is_refused() {
+    let mut harness = harness(Ok(()));
+    let reviewed = match harness.session.preview(&profile()) {
+        CommandOutcome::Completed(preview) => preview,
+        other => panic!("preview must complete, found {other:?}"),
+    };
+    let action_id = ActionId::parse("spooler-no-printers").expect("action id is valid");
+
+    let outcome = harness.session.apply_action(
+        &reviewed.id,
+        &ActionConsent {
+            preview_id: reviewed.id.clone(),
+            action_id: action_id.clone(),
+        },
+    );
+
+    assert_eq!(
+        outcome,
+        UiOutcome::Refused(Refusal::ActionNotInPreview {
+            preview_id: reviewed.id.to_string(),
+            action_id: action_id.to_string(),
+        })
+    );
+    assert_eq!(harness.script.log.read().starts, 0);
+}
+
+#[test]
+fn per_action_consent_for_a_non_applicable_action_is_refused() {
+    let mut harness = harness(Ok(()));
+    let reviewed = match harness.session.preview(&profile()) {
+        CommandOutcome::Completed(preview) => preview,
+        other => panic!("preview must complete, found {other:?}"),
+    };
+    let action_id = ActionId::parse("game-dvr-background-recording").expect("action id is valid");
+    let action = reviewed
+        .actions
+        .iter()
+        .find(|action| action.action_id == action_id)
+        .expect("the competitive profile carries the Game DVR action");
+    assert_ne!(
+        action.disposition,
+        optimi_domain::model::Disposition::Applicable
+    );
+
+    let outcome = harness.session.apply_action(
+        &reviewed.id,
+        &ActionConsent {
+            preview_id: reviewed.id.clone(),
+            action_id: action_id.clone(),
+        },
+    );
+
+    assert_eq!(
+        outcome,
+        UiOutcome::Refused(Refusal::ActionNotApplicable {
+            action_id: action_id.to_string(),
+        })
+    );
+    assert_eq!(harness.script.log.read().starts, 0);
 }
 
 #[test]

@@ -24,6 +24,11 @@ fn every_command() -> Vec<Command> {
         Command::Preview(optimi_ipc::PreviewRequest {
             profile_id: ProfileId::parse("competitive").expect("profile id is valid"),
         }),
+        Command::PreviewAction(optimi_ipc::PreviewActionRequest {
+            profile_id: ProfileId::parse("competitive").expect("profile id is valid"),
+            action_id: optimi_domain::id::ActionId::parse("diagtrack-privacy")
+                .expect("action id is valid"),
+        }),
         Command::Apply(optimi_ipc::ApplyRequest {
             preview_id: preview_id.clone(),
             consent: Consent { preview_id },
@@ -65,7 +70,7 @@ fn every_domain_command_round_trips_through_the_wire_format() {
 #[test]
 fn an_unknown_command_name_is_rejected() {
     let frame = support::raw_frame(
-        r#"{"protocol_version":2,"request_id":1,"command":{"name":"shell","params":{"command":"whoami"}}}"#,
+        r#"{"protocol_version":3,"request_id":1,"command":{"name":"shell","params":{"command":"whoami"}}}"#,
     );
 
     assert_eq!(decode_request(&frame), Err(ProtocolError::Malformed));
@@ -74,7 +79,7 @@ fn an_unknown_command_name_is_rejected() {
 #[test]
 fn an_unknown_field_inside_a_command_is_rejected() {
     let frame = support::raw_frame(
-        r#"{"protocol_version":2,"request_id":1,"command":{"name":"preview","params":{"profile_id":"competitive","service":"DiagTrack"}}}"#,
+        r#"{"protocol_version":3,"request_id":1,"command":{"name":"preview","params":{"profile_id":"competitive","service":"DiagTrack"}}}"#,
     );
 
     assert_eq!(decode_request(&frame), Err(ProtocolError::Malformed));
@@ -83,7 +88,7 @@ fn an_unknown_field_inside_a_command_is_rejected() {
 #[test]
 fn an_unknown_field_inside_the_envelope_is_rejected() {
     let frame = support::raw_frame(
-        r#"{"protocol_version":2,"request_id":1,"command":{"name":"restore_all"},"elevate":true}"#,
+        r#"{"protocol_version":3,"request_id":1,"command":{"name":"restore_all"},"elevate":true}"#,
     );
 
     assert_eq!(decode_request(&frame), Err(ProtocolError::Malformed));
@@ -92,13 +97,13 @@ fn an_unknown_field_inside_the_envelope_is_rejected() {
 #[test]
 fn a_command_from_another_protocol_version_is_rejected() {
     let frame = support::raw_frame(
-        r#"{"protocol_version":3,"request_id":1,"command":{"name":"recovery_status"}}"#,
+        r#"{"protocol_version":4,"request_id":1,"command":{"name":"recovery_status"}}"#,
     );
 
     assert_eq!(
         decode_request(&frame),
         Err(ProtocolError::UnsupportedVersion {
-            found: 3,
+            found: 4,
             supported: PROTOCOL_VERSION
         })
     );
@@ -144,7 +149,7 @@ fn malformed_json_and_trailing_bytes_are_rejected() {
     assert_eq!(decode_request(&malformed), Err(ProtocolError::Malformed));
 
     let mut trailing = support::raw_frame(
-        r#"{"protocol_version":2,"request_id":1,"command":{"name":"recovery_status"}}"#,
+        r#"{"protocol_version":3,"request_id":1,"command":{"name":"recovery_status"}}"#,
     );
     trailing.extend_from_slice(b"x");
     assert_eq!(decode_request(&trailing), Err(ProtocolError::Malformed));
@@ -158,7 +163,7 @@ fn a_truncated_length_prefix_is_rejected() {
 #[test]
 fn an_invalid_catalog_identifier_is_rejected_by_the_schema() {
     let frame = support::raw_frame(
-        r#"{"protocol_version":2,"request_id":1,"command":{"name":"preview","params":{"profile_id":"../admin"}}}"#,
+        r#"{"protocol_version":3,"request_id":1,"command":{"name":"preview","params":{"profile_id":"../admin"}}}"#,
     );
 
     assert_eq!(decode_request(&frame), Err(ProtocolError::Malformed));
@@ -175,7 +180,7 @@ fn a_frame_without_a_body_is_reported_as_io_not_as_a_command() {
 #[test]
 fn clear_history_is_a_parameterless_typed_command() {
     let frame = support::raw_frame(
-        r#"{"protocol_version":2,"request_id":5,"command":{"name":"clear_history"}}"#,
+        r#"{"protocol_version":3,"request_id":5,"command":{"name":"clear_history"}}"#,
     );
 
     let decoded = decode_request(&frame).expect("clear history decodes");
@@ -184,7 +189,7 @@ fn clear_history_is_a_parameterless_typed_command() {
     assert_eq!(decoded.command, Command::ClearHistory);
     assert_eq!(
         decode_request(&support::raw_frame(
-            r#"{"protocol_version":2,"request_id":6,"command":{"name":"clear_history","params":{}}}"#
+            r#"{"protocol_version":3,"request_id":6,"command":{"name":"clear_history","params":{}}}"#
         )),
         Err(ProtocolError::Malformed)
     );
