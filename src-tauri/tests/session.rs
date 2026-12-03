@@ -17,7 +17,10 @@ use optimi_domain::model::{
 use optimi_domain::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 use optimi_ez::session::{Session, UiOutcome};
 use optimi_ipc::client::{TransportError, WorkerClient, WorkerTransport};
-use optimi_ipc::{Command, PROTOCOL_VERSION, PreviewActionRequest, Response, ResponseBody};
+use optimi_ipc::{
+    AdmissionRefusal, Command, PROTOCOL_VERSION, PreviewActionRequest, ProtocolError, Response,
+    ResponseBody,
+};
 
 #[derive(Clone, Default)]
 struct SharedJournal(Arc<Mutex<Vec<JournalRecord>>>);
@@ -575,6 +578,41 @@ fn a_worker_that_dies_mid_command_is_reported_and_never_counted_as_success() {
         outcome,
         UiOutcome::WorkerUnavailable {
             detail: "disconnected"
+        }
+    );
+    assert_eq!(harness.writes.load(Ordering::SeqCst), 0);
+    assert!(harness.journal.read().is_empty());
+}
+
+#[test]
+fn an_admission_refusal_reports_the_worker_reason_instead_of_a_connection_loss() {
+    let mut harness = harness(Ok(()));
+    let reviewed = match harness.session.preview(&profile()) {
+        CommandOutcome::Completed(preview) => preview,
+        other => panic!("preview must complete, found {other:?}"),
+    };
+    harness.script.push(
+        optimi_ipc::encode_response(&Response {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 0,
+            body: ResponseBody::Rejected(ProtocolError::AdmissionRefused {
+                reason: AdmissionRefusal::PeerIdentityUnreadable,
+            }),
+        })
+        .expect("admission rejection encodes"),
+    );
+
+    let outcome = harness.session.apply(
+        &reviewed.id,
+        &Consent {
+            preview_id: reviewed.id.clone(),
+        },
+    );
+
+    assert_eq!(
+        outcome,
+        UiOutcome::WorkerUnavailable {
+            detail: "peer_identity_unreadable"
         }
     );
     assert_eq!(harness.writes.load(Ordering::SeqCst), 0);

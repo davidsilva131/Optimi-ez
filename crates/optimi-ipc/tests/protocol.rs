@@ -208,6 +208,25 @@ fn a_cleared_history_report_round_trips_in_a_response() {
 }
 
 #[test]
+fn an_admission_refusal_round_trips_as_a_rejection() {
+    let response = Response {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: 0,
+        body: ResponseBody::Rejected(ProtocolError::AdmissionRefused {
+            reason: optimi_ipc::AdmissionRefusal::PeerIdentityUnreadable,
+        }),
+    };
+    let frame = encode_response(&response).expect("response encodes");
+
+    assert_eq!(decode_response(&frame), Ok(response));
+    assert!(
+        frame
+            .windows(b"peer_identity_unreadable".len())
+            .any(|window| window == b"peer_identity_unreadable")
+    );
+}
+
+#[test]
 fn responses_round_trip_and_check_the_protocol_version() {
     let response = Response {
         protocol_version: PROTOCOL_VERSION,

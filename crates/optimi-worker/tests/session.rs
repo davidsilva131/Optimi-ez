@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use optimi_ipc::AdmissionRefusal;
 use optimi_ipc::identity::{ClientIdentity, ProcessIdentity};
 use optimi_worker::{Session, SessionPolicy};
 
@@ -54,20 +55,23 @@ fn rejects_a_recycled_process_id() {
 }
 
 #[test]
-fn rejects_a_client_that_started_after_the_worker() {
-    assert!(
-        policy()
-            .authorize(client(4242, WORKER_STARTED, SID))
-            .is_none()
-    );
+fn a_client_that_started_after_the_worker_is_refused_with_a_reason() {
+    let refusal = policy()
+        .authorize(client(4242, WORKER_STARTED, SID))
+        .expect_err("a client created after the worker is refused");
+
+    assert_eq!(refusal, AdmissionRefusal::LaunchedAfterWorker);
 }
 
 #[test]
-fn rejects_a_client_running_another_image() {
+fn a_client_running_another_image_is_refused_with_a_reason() {
     let mut foreign = client(4242, 9000, SID);
     foreign.image = PathBuf::from("C:/Users/player/Downloads/optimi-ez.exe");
+    let refusal = policy()
+        .authorize(foreign)
+        .expect_err("a foreign image is refused");
 
-    assert!(policy().authorize(foreign).is_none());
+    assert_eq!(refusal, AdmissionRefusal::ForeignImage);
 }
 
 #[test]
@@ -75,7 +79,7 @@ fn compares_the_image_path_without_case_sensitivity() {
     let mut upper = client(4242, 9000, SID);
     upper.image = PathBuf::from("C:/PROGRAM FILES/OPTIMI-EZ/OPTIMI-EZ.EXE");
 
-    assert!(policy().authorize(upper).is_some());
+    assert!(policy().authorize(upper).is_ok());
 }
 
 #[test]

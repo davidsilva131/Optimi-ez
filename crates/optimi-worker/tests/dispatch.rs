@@ -7,10 +7,10 @@ use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{Preview, VerifiedChange};
 use optimi_ipc::{
-    Command, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, ResponseBody, decode_response,
-    encode_request,
+    AdmissionRefusal, Command, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, ResponseBody,
+    decode_response, encode_request,
 };
-use optimi_worker::{WorkerCommands, dispatch};
+use optimi_worker::{WorkerCommands, admission_rejection, dispatch};
 
 #[derive(Clone, Default)]
 struct Calls(Arc<Mutex<Vec<&'static str>>>);
@@ -238,6 +238,33 @@ fn a_foreign_protocol_version_is_rejected_before_dispatch() {
             found: 9,
             supported: PROTOCOL_VERSION
         }
+    );
+}
+
+#[test]
+fn a_rejected_request_still_echoes_its_request_id() {
+    let (commands, calls) = RecordingCommands::new();
+    let frame =
+        raw_frame(r#"{"protocol_version":9,"request_id":41,"command":{"name":"recovery_status"}}"#);
+
+    let response = decode_response(&dispatch(&commands, &frame)).expect("rejection decodes");
+
+    assert_eq!(response.request_id, 41);
+    assert!(calls.read().is_empty());
+}
+
+#[test]
+fn an_admission_refusal_is_a_typed_rejection_without_a_request() {
+    let response = decode_response(&admission_rejection(AdmissionRefusal::ForeignImage))
+        .expect("admission rejection decodes");
+
+    assert_eq!(response.request_id, 0);
+    assert_eq!(response.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(
+        response.body,
+        ResponseBody::Rejected(optimi_ipc::ProtocolError::AdmissionRefused {
+            reason: AdmissionRefusal::ForeignImage
+        })
     );
 }
 

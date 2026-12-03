@@ -6,14 +6,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use optimi_domain::command::DomainService;
 use optimi_domain::journal::FileJournal;
 use optimi_ipc::identity::current_process_creation_time;
-use optimi_ipc::{FrameReadError, MAX_FRAME_BYTES, ProtocolError, read_frame, write_frame};
+use optimi_ipc::{
+    AdmissionRefusal, FrameReadError, MAX_FRAME_BYTES, ProtocolError, read_frame, write_frame,
+};
 use optimi_windows::WindowsSystemAdapter;
 use optimi_windows::journal::{machine_journal_path, secure_machine_journal};
 use optimi_windows::journal_key::load_or_create_journal_key;
 
 use crate::WorkerFailure;
 use crate::config::Config;
-use crate::dispatch::{WorkerCommands, dispatch, rejection};
+use crate::dispatch::{WorkerCommands, admission_rejection, dispatch, rejection};
 use crate::pipe_server::PipeServer;
 use crate::session::{Session, SessionPolicy};
 
@@ -21,6 +23,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(30);
 const ACCEPTANCE_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
 const ACCEPTANCE_BACKOFF_MAX: Duration = Duration::from_secs(1);
+const ADMISSION_NOTICE_GRACE: Duration = Duration::from_millis(100);
 const CLIENT_EXECUTABLE: &str = "optimi-ez.exe";
 
 pub fn run(config: Config) -> Result<(), WorkerFailure> {
@@ -35,14 +38,21 @@ pub fn run(config: Config) -> Result<(), WorkerFailure> {
     let mut backoff = AcceptanceBackoff::new();
     loop {
         server.connect().map_err(|_| WorkerFailure::Pipe)?;
-        let authorized = server
-            .client()
-            .ok()
-            .and_then(|client| policy.authorize(client));
-        let Some(session) = authorized else {
-            server.disconnect();
-            std::thread::sleep(backoff.rejected());
-            continue;
+        let admission = match server.client() {
+            Ok(client) => policy.authorize(client),
+            Err(_) => Err(AdmissionRefusal::PeerIdentityUnreadable),
+        };
+        let session = match admission {
+            Ok(session) => session,
+            Err(reason) => {
+                {
+                    let mut stream = server.stream();
+                    announce_refusal(&mut stream, reason);
+                }
+                server.disconnect();
+                std::thread::sleep(backoff.rejected());
+                continue;
+            }
         };
         backoff.accepted();
         activity.store(now_millis(), Ordering::Relaxed);
@@ -61,6 +71,7 @@ fn serve_connection<C: WorkerCommands>(
     let mut stream = server.stream();
     loop {
         if !server.client().is_ok_and(|client| session.allows(&client)) {
+            announce_refusal(&mut stream, AdmissionRefusal::PeerIdentityUnreadable);
             return Ok(());
         }
         match read_frame(&mut stream) {
@@ -115,6 +126,11 @@ fn now_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn announce_refusal(stream: &mut impl std::io::Write, reason: AdmissionRefusal) {
+    let _ = write_frame(stream, &admission_rejection(reason));
+    std::thread::sleep(ADMISSION_NOTICE_GRACE);
 }
 
 struct AcceptanceBackoff {

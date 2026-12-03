@@ -6,6 +6,7 @@ use optimi_domain::command::{
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, JournalStore};
 use optimi_domain::model::{Disposition, Preview, VerifiedChange};
+use optimi_ipc::ProtocolError;
 use optimi_ipc::client::{WorkerClient, WorkerError, WorkerTransport};
 use serde::Serialize;
 
@@ -237,6 +238,11 @@ fn worker_outcome<T>(result: Result<CommandOutcome<T>, WorkerError>) -> UiOutcom
         Ok(outcome) => outcome.into(),
         Err(WorkerError::ElevationCancelled) => UiOutcome::ElevationCancelled,
         Err(WorkerError::PreviewRefused(refusal)) => UiOutcome::Refused(refusal),
+        Err(WorkerError::Rejected(ProtocolError::AdmissionRefused { reason })) => {
+            UiOutcome::WorkerUnavailable {
+                detail: reason.code(),
+            }
+        }
         Err(error) => UiOutcome::WorkerUnavailable {
             detail: error.code(),
         },

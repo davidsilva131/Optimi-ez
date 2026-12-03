@@ -94,6 +94,34 @@ fn client(start_result: Result<(), TransportError>) -> (WorkerClient<FakeTranspo
 }
 
 #[test]
+fn an_uncorrelated_rejection_is_a_refusal_and_keeps_the_session() {
+    let transport = FakeTransport::new(Ok(()))
+        .with_reply(support::response_frame(
+            ResponseBody::Rejected(optimi_ipc::ProtocolError::Malformed),
+            0,
+        ))
+        .with_reply(support::response_frame(
+            ResponseBody::Preview(CommandOutcome::Completed(support::preview("preview-2"))),
+            2,
+        ));
+    let log = transport.log.clone();
+    let mut client = WorkerClient::new(transport);
+
+    let error = client
+        .preview(&support::profile_id())
+        .expect_err("a rejection is not a preview");
+    assert_eq!(
+        error,
+        WorkerError::Rejected(optimi_ipc::ProtocolError::Malformed)
+    );
+
+    client
+        .preview(&support::profile_id())
+        .expect("the session survives a rejection");
+    assert_eq!(log.read().starts, 1);
+}
+
+#[test]
 fn apply_reviewed_previews_over_the_worker_and_applies_the_worker_preview() {
     let reviewed = support::preview("preview-1");
     let fresh_id = PreviewId::parse("preview-9").expect("preview id is valid");
