@@ -4,6 +4,7 @@ use optimi_domain::command::{
     AbandonedTransaction, CommandOutcome, Consent, RecoveryStatus, Refusal, RestoreReport,
 };
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
+use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{
     Evidence, MeasurementStatus, Observation, Preview, Risk, ServiceRunState, ServiceStartType,
     ServiceState, VerifiedChange, WindowsIdentity, WindowsProductType, WindowsVersion,
@@ -101,8 +102,16 @@ pub fn refused() -> CommandOutcome<VerifiedChange> {
 pub fn recovery_status() -> RecoveryStatus {
     RecoveryStatus {
         pending_transactions: Vec::new(),
+        terminal_transactions: 0,
         writes_permitted: true,
         blocker: None,
+    }
+}
+
+pub fn cleared_history() -> ClearedHistory {
+    ClearedHistory {
+        removed: 3,
+        retained: 1,
     }
 }
 

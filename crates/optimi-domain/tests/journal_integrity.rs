@@ -5,7 +5,7 @@ use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::command::{CommandFailure, CommandOutcome, DomainService};
 use optimi_domain::id::{ActionId, TransactionId};
 use optimi_domain::journal::{
-    FileJournal, JournalKey, JournalRecord, JournalStore, TransactionState,
+    ClearedHistory, FileJournal, JournalKey, JournalRecord, JournalStore, TransactionState,
 };
 use optimi_domain::model::{
     ActivePowerPlan, AntiCheatState, Observation, ReadFailure, ServiceRunState, ServiceSnapshot,
@@ -149,8 +149,16 @@ impl Scratch {
     }
 
     fn seed(&self) {
+        self.seed_state("tx-1", TransactionState::Applying);
+    }
+
+    fn seed_state(&self, transaction_id: &str, state: TransactionState) {
+        let mut record = record();
+        record.transaction_id =
+            TransactionId::parse(transaction_id).expect("transaction id is valid");
+        record.state = state;
         FileJournal::new(&self.journal, key())
-            .append(record())
+            .append(record)
             .expect("signed record is written");
     }
 
@@ -260,4 +268,55 @@ fn a_valid_signed_journal_restores_the_recorded_snapshot() {
         .records()
         .expect("restored journal verifies");
     assert_eq!(records[0].state, TransactionState::Restored);
+}
+
+#[test]
+fn clearing_terminal_history_keeps_pending_transactions_and_valid_macs() {
+    let scratch = Scratch::new("clear");
+    for (transaction_id, state) in [
+        ("tx-applying", TransactionState::Applying),
+        ("tx-verified", TransactionState::Verified),
+        ("tx-recovery", TransactionState::RecoveryRequired),
+        ("tx-restoring", TransactionState::Restoring),
+        ("tx-restored", TransactionState::Restored),
+        ("tx-abandoned", TransactionState::Abandoned),
+    ] {
+        scratch.seed_state(transaction_id, state);
+    }
+    let domain = DomainService::new(
+        FakeAdapter::at(stopped_disabled()),
+        FileJournal::new(&scratch.journal, key()),
+    );
+
+    let outcome = domain.clear_history();
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Completed(ClearedHistory {
+            removed: 3,
+            retained: 3,
+        })
+    );
+    let records = FileJournal::new(&scratch.journal, key())
+        .records()
+        .expect("remaining records still pass the mac check");
+    let transaction_ids: Vec<&str> = records
+        .iter()
+        .map(|record| record.transaction_id.as_str())
+        .collect();
+    assert_eq!(
+        transaction_ids,
+        vec!["tx-applying", "tx-recovery", "tx-restoring"]
+    );
+    assert!(records.iter().all(|record| record.state.is_pending()));
+
+    let repeated = domain.clear_history();
+
+    assert_eq!(
+        repeated,
+        CommandOutcome::Completed(ClearedHistory {
+            removed: 0,
+            retained: 3,
+        })
+    );
 }

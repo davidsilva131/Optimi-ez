@@ -8,7 +8,7 @@ Optimi-ez changes persistent Windows state, sometimes with elevated privileges. 
 
 ## Decision
 
-Before every external side effect, persist a transaction and a lossless snapshot of every field the typed action will change. After applying or restoring, re-read actual Windows state and verify the result; accepting a request is not success. Keep configuration and runtime status as separate state axes when an action can affect both. An interrupted operation, unknown read, stale state, or mismatch enters `recovery_required` and blocks new writes. Record the Windows build. If it changes, show the diff, mark fields that cannot be verified, and require explicit confirmation before attempting restoration. Never delete an unverified transaction; retain closed transactions until the person deletes them manually.
+Before every external side effect, persist a transaction and a lossless snapshot of every field the typed action will change. After applying or restoring, re-read actual Windows state and verify the result; accepting a request is not success. Keep configuration and runtime status as separate state axes when an action can affect both. An interrupted operation, unknown read, stale state, or mismatch enters `recovery_required` and blocks new writes. Record the Windows build. If it changes, show the diff, mark fields that cannot be verified, and require explicit confirmation before attempting restoration. Never delete an unverified transaction; retain closed transactions until the person deletes them manually. Manual deletion is a worker-side operation that removes only closed transactions — `verified`, `restored`, and `abandoned` — and reports how many records it removed and how many pending transactions it retained.
 
 ## Alternatives considered
 

@@ -13,8 +13,8 @@ use optimi_domain::command::{
 };
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{
-    FileJournal, JournalError, JournalKey, JournalRecord, JournalStore, MemoryJournal,
-    TransactionState,
+    ClearedHistory, FileJournal, JournalError, JournalKey, JournalRecord, JournalStore,
+    MemoryJournal, TransactionState,
 };
 use optimi_domain::model::{
     ActivePowerPlan, AntiCheatState, Disposition, DispositionReason, Evidence, Gate,
@@ -335,6 +335,21 @@ impl JournalStore for RecordingJournal {
             return Err(JournalError::Io);
         }
         Ok(lock(&self.records).clone())
+    }
+
+    fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError> {
+        if self.fail_read.load(Ordering::SeqCst) {
+            return Err(JournalError::Io);
+        }
+        let mut records = lock(&self.records);
+        let before = records.len();
+        records.retain(|record| !record.state.is_terminal());
+        let retained = records.len();
+        lock(&self.events).push("journal:clear".to_owned());
+        Ok(ClearedHistory {
+            removed: before - retained,
+            retained,
+        })
     }
 }
 
@@ -1453,8 +1468,124 @@ fn recovery_status_fails_closed_when_the_journal_cannot_be_read() {
     let status = completed_status(domain.recovery_status());
 
     assert!(status.pending_transactions.is_empty());
+    assert_eq!(status.terminal_transactions, 0);
     assert!(!status.writes_permitted);
     assert_eq!(status.blocker, Some(WriteBlocker::JournalUnavailable));
+}
+
+#[test]
+fn recovery_status_counts_terminal_transactions_available_for_manual_deletion() {
+    let (domain, journal) = recording_domain(ready_adapter());
+    journal
+        .append(journaled_transaction("tx-1", TransactionState::Verified))
+        .expect("verified record appends");
+    journal
+        .append(journaled_transaction("tx-2", TransactionState::Restored))
+        .expect("restored record appends");
+    journal
+        .append(journaled_transaction("tx-3", TransactionState::Applying))
+        .expect("pending record appends");
+
+    let status = completed_status(domain.recovery_status());
+
+    assert_eq!(status.terminal_transactions, 2);
+    assert_eq!(pending_ids(&status), vec!["tx-3"]);
+}
+
+#[test]
+fn clear_history_removes_only_terminal_transactions_and_reports_counts() {
+    let (domain, journal) = recording_domain(ready_adapter());
+    for (transaction_id, state) in [
+        ("tx-applying", TransactionState::Applying),
+        ("tx-verified", TransactionState::Verified),
+        ("tx-recovery", TransactionState::RecoveryRequired),
+        ("tx-restoring", TransactionState::Restoring),
+        ("tx-restored", TransactionState::Restored),
+        ("tx-abandoned", TransactionState::Abandoned),
+    ] {
+        journal
+            .append(journaled_transaction(transaction_id, state))
+            .expect("record appends");
+    }
+
+    let outcome = domain.clear_history();
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Completed(ClearedHistory {
+            removed: 3,
+            retained: 3,
+        })
+    );
+    let states: Vec<TransactionState> = journal
+        .snapshot()
+        .iter()
+        .map(|record| record.state)
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            TransactionState::Applying,
+            TransactionState::RecoveryRequired,
+            TransactionState::Restoring,
+        ]
+    );
+}
+
+#[test]
+fn clear_history_is_idempotent() {
+    let (domain, journal) = recording_domain(ready_adapter());
+    journal
+        .append(journaled_transaction(
+            "tx-verified",
+            TransactionState::Verified,
+        ))
+        .expect("verified record appends");
+    journal
+        .append(journaled_transaction(
+            "tx-applying",
+            TransactionState::Applying,
+        ))
+        .expect("pending record appends");
+
+    let first = domain.clear_history();
+    let second = domain.clear_history();
+
+    assert_eq!(
+        first,
+        CommandOutcome::Completed(ClearedHistory {
+            removed: 1,
+            retained: 1,
+        })
+    );
+    assert_eq!(
+        second,
+        CommandOutcome::Completed(ClearedHistory {
+            removed: 0,
+            retained: 1,
+        })
+    );
+    assert_eq!(journal.snapshot().len(), 1);
+}
+
+#[test]
+fn clear_history_fails_without_deleting_when_the_journal_cannot_be_read() {
+    let (domain, journal) = recording_domain(ready_adapter());
+    journal
+        .append(journaled_transaction(
+            "tx-verified",
+            TransactionState::Verified,
+        ))
+        .expect("verified record appends");
+    journal.fail_reads();
+
+    let outcome = domain.clear_history();
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Failed(CommandFailure::JournalWrite)
+    );
+    assert_eq!(journal.snapshot().len(), 1);
 }
 
 #[test]

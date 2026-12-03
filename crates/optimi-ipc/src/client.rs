@@ -4,6 +4,7 @@ use optimi_domain::command::{
     AbandonedTransaction, CommandOutcome, Consent, RecoveryStatus, Refusal, RestoreReport,
 };
 use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
+use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{Preview, VerifiedChange};
 
 use crate::{
@@ -179,6 +180,13 @@ impl<T: WorkerTransport> WorkerClient<T> {
     pub fn recovery_status(&mut self) -> Result<CommandOutcome<RecoveryStatus>, WorkerError> {
         match self.send(Command::RecoveryStatus)? {
             ResponseBody::RecoveryStatus(outcome) => Ok(outcome),
+            _ => Err(self.unexpected_reply()),
+        }
+    }
+
+    pub fn clear_history(&mut self) -> Result<CommandOutcome<ClearedHistory>, WorkerError> {
+        match self.send(Command::ClearHistory)? {
+            ResponseBody::ClearHistory(outcome) => Ok(outcome),
             _ => Err(self.unexpected_reply()),
         }
     }

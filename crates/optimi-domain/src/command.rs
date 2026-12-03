@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::SystemAdapter;
 use crate::catalog::{Catalog, CatalogAction};
 use crate::id::{ActionId, PreviewId, ProfileId, TransactionId};
-use crate::journal::{JournalError, JournalLock, JournalRecord, JournalStore, TransactionState};
+use crate::journal::{
+    ClearedHistory, JournalError, JournalLock, JournalRecord, JournalStore, TransactionState,
+};
 use crate::model::{
     ActionPreview, Disposition, DispositionReason, Gate, Observation, PlatformSupport, Preview,
     ReadFailure, ServiceRunState, ServiceSnapshot, ServiceStartType, ServiceState, VerifiedChange,
@@ -225,6 +227,7 @@ impl From<&JournalRecord> for PendingTransaction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryStatus {
     pub pending_transactions: Vec<PendingTransaction>,
+    pub terminal_transactions: usize,
     pub writes_permitted: bool,
     pub blocker: Option<WriteBlocker>,
 }
@@ -233,6 +236,7 @@ impl RecoveryStatus {
     fn pending(record: &JournalRecord) -> Self {
         Self {
             pending_transactions: vec![PendingTransaction::from(record)],
+            terminal_transactions: 0,
             writes_permitted: false,
             blocker: Some(WriteBlocker::PendingRecovery),
         }
@@ -241,6 +245,7 @@ impl RecoveryStatus {
     fn journal_unavailable() -> Self {
         Self {
             pending_transactions: Vec::new(),
+            terminal_transactions: 0,
             writes_permitted: false,
             blocker: Some(WriteBlocker::JournalUnavailable),
         }
@@ -818,6 +823,20 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
         }
     }
 
+    pub fn clear_history(&self) -> CommandOutcome<ClearedHistory> {
+        let _guard = match self.begin_write() {
+            WriteStart::Acquired(guard) => guard,
+            WriteStart::Busy => return CommandOutcome::Refused(Refusal::WriteInProgress),
+            WriteStart::Unavailable => {
+                return CommandOutcome::Failed(CommandFailure::JournalWrite);
+            }
+        };
+        match self.journal.clear_terminal_history() {
+            Ok(cleared) => CommandOutcome::Completed(cleared),
+            Err(_) => CommandOutcome::Failed(CommandFailure::JournalWrite),
+        }
+    }
+
     fn action_preview(&self, action: &CatalogAction, platform: PlatformSupport) -> ActionPreview {
         let observed = match self.adapter.service_state(&action.service) {
             Ok(state) => Observation::observed(state),
@@ -1029,9 +1048,14 @@ fn recovery_status(records: &[JournalRecord]) -> RecoveryStatus {
         .filter(|record| record.state.is_pending())
         .map(PendingTransaction::from)
         .collect();
+    let terminal_transactions = records
+        .iter()
+        .filter(|record| record.state.is_terminal())
+        .count();
     let writes_permitted = pending_transactions.is_empty();
     RecoveryStatus {
         pending_transactions,
+        terminal_transactions,
         writes_permitted,
         blocker: (!writes_permitted).then_some(WriteBlocker::PendingRecovery),
     }

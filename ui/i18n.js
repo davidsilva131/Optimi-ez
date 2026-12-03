@@ -139,7 +139,11 @@ window.optimiI18n = {
     "recovery.permitted": "Permitted",
     "recovery.notPermitted": "Not permitted",
     "recovery.blocker.pending_recovery": "A pending transaction must be recovered before new changes.",
-    "recovery.blocker.journal_unavailable": "The journal cannot be read, so new changes are blocked."
+    "recovery.blocker.journal_unavailable": "The journal cannot be read, so new changes are blocked.",
+    "recovery.clearHistory": "Clear verified history",
+    "recovery.clearHistoryHint": "Deletes verified, restored, and abandoned entries. Pending transactions are never deleted.",
+    "recovery.clearHistoryConfirm": "Delete all verified, restored, and abandoned journal entries? Pending transactions are kept. This deletion cannot be undone.",
+    "status.historyCleared": "Cleared {removed} verified history entries. Pending transactions kept: {retained}."
   },
   es: {
     "lang.label": "Idioma",
@@ -281,6 +285,10 @@ window.optimiI18n = {
     "recovery.permitted": "Permitidas",
     "recovery.notPermitted": "No permitidas",
     "recovery.blocker.pending_recovery": "Se debe recuperar una transacción pendiente antes de hacer cambios nuevos.",
-    "recovery.blocker.journal_unavailable": "No se puede leer el diario, así que los cambios nuevos están bloqueados."
+    "recovery.blocker.journal_unavailable": "No se puede leer el diario, así que los cambios nuevos están bloqueados.",
+    "recovery.clearHistory": "Borrar historial verificado",
+    "recovery.clearHistoryHint": "Borra las entradas verificadas, restauradas y abandonadas. Las transacciones pendientes nunca se borran.",
+    "recovery.clearHistoryConfirm": "¿Borrar todas las entradas verificadas, restauradas y abandonadas del diario? Las transacciones pendientes se conservan. Esta eliminación no se puede deshacer.",
+    "status.historyCleared": "Se borraron {removed} entradas del historial verificado. Transacciones pendientes conservadas: {retained}."
   }
 };

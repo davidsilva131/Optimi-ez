@@ -4,7 +4,7 @@ use optimi_domain::command::{
     DomainService, RecoveryStatus, RestoreReport,
 };
 use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
-use optimi_domain::journal::JournalStore;
+use optimi_domain::journal::{ClearedHistory, JournalStore};
 use optimi_domain::model::{Preview, VerifiedChange};
 use optimi_ipc::{
     Command, PROTOCOL_VERSION, Request, Response, ResponseBody, decode_request, encode_response,
@@ -26,6 +26,7 @@ pub trait WorkerCommands {
         service: &str,
     ) -> CommandOutcome<AbandonedTransaction>;
     fn recovery_status(&self) -> CommandOutcome<RecoveryStatus>;
+    fn clear_history(&self) -> CommandOutcome<ClearedHistory>;
 }
 
 impl<A: SystemAdapter, J: JournalStore> WorkerCommands for DomainService<A, J> {
@@ -72,6 +73,10 @@ impl<A: SystemAdapter, J: JournalStore> WorkerCommands for DomainService<A, J> {
 
     fn recovery_status(&self) -> CommandOutcome<RecoveryStatus> {
         DomainService::recovery_status(self)
+    }
+
+    fn clear_history(&self) -> CommandOutcome<ClearedHistory> {
+        DomainService::clear_history(self)
     }
 }
 
@@ -124,5 +129,6 @@ fn handle<C: WorkerCommands>(commands: &C, request: Request) -> ResponseBody {
             ResponseBody::Abandon(commands.abandon(&request.transaction_id, &request.service))
         }
         Command::RecoveryStatus => ResponseBody::RecoveryStatus(commands.recovery_status()),
+        Command::ClearHistory => ResponseBody::ClearHistory(commands.clear_history()),
     }
 }
