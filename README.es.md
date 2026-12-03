@@ -36,7 +36,7 @@ La primera escritura verificada ya está implementada en el dominio:
 
 El panel de recuperación expone las transacciones pendientes del diario, con el servicio y la instantánea a la que volverían, y permite restaurarlas una a una incluso después de reiniciar. Las escrituras nuevas siguen bloqueadas hasta que no queda ninguna pendiente. Una transacción que ya no se puede restaurar —por ejemplo, porque el servicio desapareció— se puede abandonar de forma explícita: la interfaz pide confirmación con una advertencia y el diario conserva la decisión sin restaurar nada. `restore_all` aplica la misma ruta a todas las pendientes, enumera las que no puede restaurar en lugar de detenerse en la primera y devuelve el resto como restauradas.
 
-La interfaz corre como `asInvoker`. Al aplicar un cambio, Windows pide UAC y entrega la orden aprobada a `optimi-worker.exe`, que se ejecuta con `requireAdministrator`, valida la petición y la lleva a cabo. El worker atiende un pipe con DACL protegida y solo admite a un par tras comprobar su imagen, su hora de creación y el SID de su token. Los registros del diario de máquina se autentican con HMAC-SHA256 y una clave guardada en `HKLM` que el usuario sin privilegios no puede leer. Un solo worker sirve a la sesión de la aplicación y termina al desconectarse o tras diez minutos de inactividad.
+La interfaz corre como `asInvoker`. Al aplicar un cambio, Windows pide UAC y entrega la orden aprobada a `optimi-worker.exe`, que se ejecuta con `requireAdministrator`, valida la petición y la lleva a cabo. El worker atiende un pipe con DACL protegida y un nonce de un solo uso en el nombre; solo admite a un par tras comprobar su imagen y su hora de creación. Los registros del diario de máquina se autentican con HMAC-SHA256 y una clave guardada en `HKLM` que el usuario sin privilegios no puede leer. Un solo worker sirve a la sesión de la aplicación y termina al desconectarse o tras diez minutos de inactividad.
 
 El catálogo es cerrado y no contiene acciones irreversibles. La aplicación no promete FPS, latencia ni mejoras porcentuales. Todavía no la uses para cambiar servicios en un equipo que no sea una VM de prueba.
 
@@ -75,7 +75,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-`cargo test` ejecuta 187 pruebas; 2 están ignoradas porque solo corren en la VM desechable. Las pruebas de escritura del dominio usan un adaptador falso en memoria. La prueba de escritura del adaptador real aplica y deshace DiagTrack, exige una shell elevada y no corre sin el cerrojo explícito:
+`cargo test` ejecuta 188 pruebas; 2 están ignoradas porque solo corren en la VM desechable. Las pruebas de escritura del dominio usan un adaptador falso en memoria. La prueba de escritura del adaptador real aplica y deshace DiagTrack, exige una shell elevada y no corre sin el cerrojo explícito:
 
 ```bash
 OPTIMI_VM_WRITE_TEST=1 cargo test -p optimi-windows --test windows_write -- --ignored

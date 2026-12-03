@@ -36,7 +36,7 @@ The first verified write path is implemented in the domain:
 
 The recovery panel lists the journal's pending transactions with the service and the snapshot they would return to, and restores them one at a time, including after a restart. New writes remain blocked until none are pending. A transaction that can no longer be restored — for example, because the service disappeared — can be abandoned explicitly: the interface asks for confirmation with a warning, and the journal keeps the decision without restoring anything. `restore_all` follows the same path for every pending transaction, lists the ones it cannot restore instead of stopping at the first, and returns the rest as restored.
 
-The interface runs as `asInvoker`. When a change is applied, Windows prompts for UAC and hands the approved command to `optimi-worker.exe`, which runs with `requireAdministrator`, validates the request and carries it out. The worker serves a pipe with a protected DACL and admits a peer only after checking its image, creation time and token SID. Machine journal records are authenticated with HMAC-SHA256 using a key stored in `HKLM` that the unprivileged user cannot read. One worker serves the app session and exits when the app disconnects or after ten minutes idle.
+The interface runs as `asInvoker`. When a change is applied, Windows prompts for UAC and hands the approved command to `optimi-worker.exe`, which runs with `requireAdministrator`, validates the request and carries it out. The worker serves a pipe with a protected DACL and a one-time nonce in the name; it admits a peer only after checking its image and creation time. Machine journal records are authenticated with HMAC-SHA256 using a key stored in `HKLM` that the unprivileged user cannot read. One worker serves the app session and exits when the app disconnects or after ten minutes idle.
 
 The catalog is closed and contains no irreversible actions. The application makes no FPS, latency or percentage claims. Do not use it yet to change services on anything other than a test VM.
 
@@ -75,7 +75,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-`cargo test` runs 187 tests; 2 are ignored because they only run in the disposable VM. Domain write tests use an in-memory fake adapter. The real adapter's write test applies and undoes DiagTrack, requires an elevated shell and does not run without the explicit gate:
+`cargo test` runs 188 tests; 2 are ignored because they only run in the disposable VM. Domain write tests use an in-memory fake adapter. The real adapter's write test applies and undoes DiagTrack, requires an elevated shell and does not run without the explicit gate:
 
 ```bash
 OPTIMI_VM_WRITE_TEST=1 cargo test -p optimi-windows --test windows_write -- --ignored
