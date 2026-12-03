@@ -4,6 +4,7 @@ use optimi_domain::command::{
     AbandonedTransaction, CommandOutcome, Consent, RecoveryStatus, Refusal, RestoreReport,
 };
 use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
+use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{Preview, VerifiedChange};
 use optimi_ipc::{
     Command, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, ResponseBody, decode_response,
@@ -79,6 +80,11 @@ impl WorkerCommands for RecordingCommands {
         self.record("recovery_status");
         CommandOutcome::Refused(Refusal::WriteInProgress)
     }
+
+    fn clear_history(&self) -> CommandOutcome<ClearedHistory> {
+        self.record("clear_history");
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
 }
 
 struct HugeReport {
@@ -142,6 +148,10 @@ impl WorkerCommands for HugeReport {
     fn recovery_status(&self) -> CommandOutcome<RecoveryStatus> {
         CommandOutcome::Refused(Refusal::WriteInProgress)
     }
+
+    fn clear_history(&self) -> CommandOutcome<ClearedHistory> {
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
 }
 
 fn frame(request_id: u64, command: Command) -> Vec<u8> {
@@ -194,7 +204,7 @@ fn a_valid_command_reaches_its_handler_and_keeps_the_request_id() {
 fn an_unknown_command_is_rejected_before_dispatch() {
     let (commands, calls) = RecordingCommands::new();
     let frame = raw_frame(
-        r#"{"protocol_version":1,"request_id":3,"command":{"name":"shell","params":{"command":"whoami"}}}"#,
+        r#"{"protocol_version":2,"request_id":3,"command":{"name":"shell","params":{"command":"whoami"}}}"#,
     );
 
     let response = dispatch(&commands, &frame);
@@ -252,7 +262,7 @@ fn malformed_json_is_rejected_before_dispatch() {
 fn an_unknown_field_is_rejected_before_dispatch() {
     let (commands, calls) = RecordingCommands::new();
     let frame = raw_frame(
-        r#"{"protocol_version":1,"request_id":3,"command":{"name":"preview","params":{"profile_id":"competitive","registry_path":"HKLM\\System"}}}"#,
+        r#"{"protocol_version":2,"request_id":3,"command":{"name":"preview","params":{"profile_id":"competitive","registry_path":"HKLM\\System"}}}"#,
     );
 
     let response = dispatch(&commands, &frame);
@@ -265,7 +275,7 @@ fn an_unknown_field_is_rejected_before_dispatch() {
 fn an_invalid_catalog_identifier_is_rejected_before_dispatch() {
     let (commands, calls) = RecordingCommands::new();
     let frame = raw_frame(
-        r#"{"protocol_version":1,"request_id":3,"command":{"name":"preview","params":{"profile_id":"../admin"}}}"#,
+        r#"{"protocol_version":2,"request_id":3,"command":{"name":"preview","params":{"profile_id":"../admin"}}}"#,
     );
 
     let response = dispatch(&commands, &frame);
@@ -301,6 +311,7 @@ fn every_approved_domain_command_reaches_exactly_its_handler() {
             service: "DiagTrack".to_owned(),
         }),
         Command::RecoveryStatus,
+        Command::ClearHistory,
     ] {
         dispatch(&commands, &frame(1, command));
     }
@@ -314,7 +325,8 @@ fn every_approved_domain_command_reaches_exactly_its_handler() {
             "restore_transaction",
             "restore_all",
             "abandon",
-            "recovery_status"
+            "recovery_status",
+            "clear_history"
         ]
     );
 }

@@ -8,7 +8,7 @@ People need to inspect a read-only preview before Windows changes occur, while a
 
 ## Decision
 
-The Tauri 2 UI runs as `asInvoker`. The one approved domain command surface is `preview`, `apply(preview_id, consent)`, `undo`, `restore_all`, and `recovery_status`. A typed system-adapter trait sits behind that surface and provides the reads, snapshots, writes, and verification required by catalog actions. The domain behavior is tested through this seam with an in-memory fake adapter; the real Windows adapter is exercised only in a disposable Windows 11 VM.
+The Tauri 2 UI runs as `asInvoker`. The one approved domain command surface is `preview`, `apply(preview_id, consent)`, `undo`, `restore_transaction`, `restore_after_build_change`, `restore_all`, `abandon`, `recovery_status`, and `clear_history`. `clear_history` deletes only terminal records — `verified`, `restored`, and `abandoned` — and never a pending transaction. A typed system-adapter trait sits behind that surface and provides the reads, snapshots, writes, and verification required by catalog actions. The domain behavior is tested through this seam with an in-memory fake adapter; the real Windows adapter is exercised only in a disposable Windows 11 VM.
 
 Privileged writes run in an on-demand elevated worker after explicit consent. The worker accepts only validated domain commands and catalog IDs, re-reads state and gates before each side effect, and never accepts arbitrary commands, registry paths, or executable text. The worker is not resident. UI queries for preview are read-only and do not trigger elevation.
 

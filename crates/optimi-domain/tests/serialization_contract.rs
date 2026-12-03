@@ -3,6 +3,7 @@ use optimi_domain::command::{
     Refusal, RestoreDiff, RestoreFieldDiff, RestoreFieldStatus, RestorePlan,
 };
 use optimi_domain::id::{ActionId, TransactionId};
+use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{
     Gate, Observation, ReadFailure, ServiceRunState, ServiceStartType, ServiceState,
     VerifiedChange, WindowsProductType, WindowsVersion,
@@ -166,5 +167,17 @@ fn a_gate_refusal_carries_the_gate() {
         })
         .expect("refusal serializes"),
         json!({ "reason": "gate_blocked", "gate": "anti_cheat" })
+    );
+}
+
+#[test]
+fn cleared_history_reports_removed_and_retained_counts() {
+    assert_eq!(
+        serde_json::to_value(ClearedHistory {
+            removed: 3,
+            retained: 2
+        })
+        .expect("cleared history serializes"),
+        json!({ "removed": 3, "retained": 2 })
     );
 }

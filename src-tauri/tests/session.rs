@@ -6,7 +6,9 @@ use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::catalog::Catalog;
 use optimi_domain::command::{CommandOutcome, Consent, DomainService, Refusal};
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
-use optimi_domain::journal::{JournalError, JournalRecord, JournalStore, ReadOnlyJournal};
+use optimi_domain::journal::{
+    ClearedHistory, JournalError, JournalRecord, JournalStore, ReadOnlyJournal,
+};
 use optimi_domain::model::{
     ActivePowerPlan, AntiCheatState, Observation, Preview, ReadFailure, ServiceRunState,
     ServiceStartType, ServiceState, VerifiedChange, WindowsIdentity, WindowsProductType,
@@ -45,6 +47,17 @@ impl JournalStore for SharedJournal {
 
     fn records(&self) -> Result<Vec<JournalRecord>, JournalError> {
         Ok(self.read().clone())
+    }
+
+    fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError> {
+        let mut records = self.read();
+        let before = records.len();
+        records.retain(|record| !record.state.is_terminal());
+        let retained = records.len();
+        Ok(ClearedHistory {
+            removed: before - retained,
+            retained,
+        })
     }
 }
 
@@ -268,11 +281,41 @@ fn recovery_status_reads_the_journal_without_starting_the_worker() {
         outcome,
         CommandOutcome::Completed(optimi_domain::command::RecoveryStatus {
             pending_transactions: Vec::new(),
+            terminal_transactions: 0,
             writes_permitted: true,
             blocker: None,
         })
     );
     assert_eq!(harness.script.log.read().starts, 0);
+}
+
+#[test]
+fn clear_history_asks_the_worker_and_never_writes_the_journal_locally() {
+    let mut harness = harness(Ok(()));
+    harness.script.push(
+        optimi_ipc::encode_response(&Response {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 1,
+            body: ResponseBody::ClearHistory(CommandOutcome::Completed(ClearedHistory {
+                removed: 2,
+                retained: 1,
+            })),
+        })
+        .expect("response encodes"),
+    );
+
+    let outcome = harness.session.clear_history();
+
+    assert_eq!(
+        outcome,
+        UiOutcome::Completed(ClearedHistory {
+            removed: 2,
+            retained: 1,
+        })
+    );
+    assert_eq!(harness.script.log.commands(), vec![Command::ClearHistory]);
+    assert!(harness.journal.read().is_empty());
+    assert_eq!(harness.writes.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -542,6 +585,7 @@ fn the_unprivileged_session_cannot_write_the_machine_journal() {
         status,
         CommandOutcome::Completed(optimi_domain::command::RecoveryStatus {
             pending_transactions: Vec::new(),
+            terminal_transactions: 0,
             writes_permitted: true,
             blocker: None,
         })

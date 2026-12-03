@@ -51,6 +51,16 @@ impl TransactionState {
             Self::Applying | Self::RecoveryRequired | Self::Restoring
         )
     }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Verified | Self::Restored | Self::Abandoned)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearedHistory {
+    pub removed: usize,
+    pub retained: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +128,7 @@ pub trait JournalStore: Send + Sync {
     fn append(&self, record: JournalRecord) -> Result<(), JournalError>;
     fn update(&self, record: JournalRecord) -> Result<(), JournalError>;
     fn records(&self) -> Result<Vec<JournalRecord>, JournalError>;
+    fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError>;
     fn lock_exclusive(&self) -> Result<JournalLock<'_>, JournalError> {
         Ok(JournalLock::unlocked())
     }
@@ -161,6 +172,17 @@ impl JournalStore for MemoryJournal {
 
     fn records(&self) -> Result<Vec<JournalRecord>, JournalError> {
         Ok(lock(&self.records).clone())
+    }
+
+    fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError> {
+        let mut records = lock(&self.records);
+        let before = records.len();
+        records.retain(|record| !record.state.is_terminal());
+        let retained = records.len();
+        Ok(ClearedHistory {
+            removed: before - retained,
+            retained,
+        })
     }
 }
 
@@ -233,6 +255,10 @@ impl JournalStore for ReadOnlyJournal {
 
     fn records(&self) -> Result<Vec<JournalRecord>, JournalError> {
         read_display_records(&self.path)
+    }
+
+    fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError> {
+        Err(JournalError::ReadOnly)
     }
 
     fn lock_exclusive(&self) -> Result<JournalLock<'_>, JournalError> {
@@ -343,6 +369,22 @@ impl JournalStore for FileJournal {
         self.read()
     }
 
+    fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError> {
+        let _guard = lock(&self.lock);
+        let records = self.read()?;
+        let before = records.len();
+        let remaining: Vec<JournalRecord> = records
+            .into_iter()
+            .filter(|record| !record.state.is_terminal())
+            .collect();
+        let retained = remaining.len();
+        let removed = before - retained;
+        if removed > 0 {
+            self.write(&remaining)?;
+        }
+        Ok(ClearedHistory { removed, retained })
+    }
+
     fn lock_exclusive(&self) -> Result<JournalLock<'_>, JournalError> {
         #[cfg(windows)]
         {
@@ -446,6 +488,33 @@ mod tests {
     }
 
     #[test]
+    fn memory_journal_clears_only_terminal_records() {
+        let journal = MemoryJournal::new();
+        let mut verified = sample_record();
+        verified.state = TransactionState::Verified;
+        let mut pending = sample_record();
+        pending.transaction_id = TransactionId::parse("tx-2").expect("transaction id is valid");
+        pending.state = TransactionState::Restoring;
+        journal.append(verified).expect("verified record appends");
+        journal.append(pending).expect("pending record appends");
+
+        let cleared = journal
+            .clear_terminal_history()
+            .expect("terminal history clears");
+
+        assert_eq!(
+            cleared,
+            ClearedHistory {
+                removed: 1,
+                retained: 1
+            }
+        );
+        let records = journal.records().expect("journal reads");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].state, TransactionState::Restoring);
+    }
+
+    #[test]
     fn file_journal_persists_appends_and_updates() {
         let path = temporary_path();
         let journal = FileJournal::new(&path, key());
@@ -485,6 +554,10 @@ mod tests {
             Some(JournalError::ReadOnly)
         );
         assert_eq!(read_only.update(record).err(), Some(JournalError::ReadOnly));
+        assert_eq!(
+            read_only.clear_terminal_history().err(),
+            Some(JournalError::ReadOnly)
+        );
         assert_eq!(
             read_only.lock_exclusive().err(),
             Some(JournalError::ReadOnly)

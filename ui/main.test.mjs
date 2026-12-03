@@ -23,7 +23,8 @@ const elementIds = [
   "recovery-restorable",
   "recovery-blocker",
   "build-change",
-  "restore-anyway"
+  "restore-anyway",
+  "clear-history"
 ];
 
 class FakeElement {
@@ -94,7 +95,12 @@ function failed(payload) {
   return { outcome: "failed", payload };
 }
 
-function recoveryStatus({ pending = [], writesPermitted = false, blocker = null } = {}) {
+function recoveryStatus({
+  pending = [],
+  writesPermitted = false,
+  blocker = null,
+  terminal = 0
+} = {}) {
   return {
     pending_transactions: pending.map((entry) =>
       typeof entry === "string"
@@ -114,6 +120,7 @@ function recoveryStatus({ pending = [], writesPermitted = false, blocker = null 
           }
         : entry
     ),
+    terminal_transactions: terminal,
     writes_permitted: writesPermitted,
     blocker
   };
@@ -944,6 +951,69 @@ test("an abandon refusal is reported without closing the transaction", async () 
     "The write was refused: Transaction tx-4 can still be restored, so it cannot be abandoned."
   );
   assert.equal(harness.elements.get("recovery-pending").textContent, "tx-4");
+});
+
+test("clearing verified history needs confirmation and keeps pending transactions", async () => {
+  const handlers = () => {
+    let cleared = false;
+    return {
+      preview_profile: completed(previewFixture()),
+      recovery_status: () =>
+        completed(
+          recoveryStatus({
+            pending: [pendingTransaction()],
+            writesPermitted: false,
+            blocker: "pending_recovery",
+            terminal: cleared ? 0 : 3
+          })
+        ),
+      clear_history: () => {
+        cleared = true;
+        return completed({ removed: 3, retained: 1 });
+      }
+    };
+  };
+
+  const disabled = await createHarness({
+    preview_profile: completed(previewFixture()),
+    recovery_status: completed(recoveryStatus({ writesPermitted: true }))
+  });
+  assert.equal(disabled.elements.get("clear-history").disabled, true);
+  disabled.elements.get("clear-history").click();
+  await settle();
+  assert.equal(
+    disabled.calls.filter((call) => call.command === "clear_history").length,
+    0
+  );
+
+  const declined = await createHarness(handlers(), { confirm: () => false });
+  assert.equal(declined.elements.get("clear-history").disabled, false);
+  declined.elements.get("clear-history").click();
+  await settle();
+  assert.equal(
+    declined.calls.filter((call) => call.command === "clear_history").length,
+    0
+  );
+
+  const accepted = await createHarness(handlers());
+  accepted.elements.get("clear-history").click();
+  await settle();
+  assert.equal(
+    accepted.calls.filter((call) => call.command === "clear_history").length,
+    1
+  );
+  assert.equal(
+    accepted.elements.get("status").textContent,
+    "Cleared 3 verified history entries. Pending transactions kept: 1."
+  );
+  assert.equal(accepted.elements.get("clear-history").disabled, true);
+  assert.equal(accepted.elements.get("recovery-pending").textContent, "tx-4");
+  assert.equal(accepted.elements.get("apply").disabled, true);
+  accepted.switchLanguage("es");
+  assert.equal(
+    accepted.elements.get("status").textContent,
+    "Se borraron 3 entradas del historial verificado. Transacciones pendientes conservadas: 1."
+  );
 });
 
 test("cancelling windows approval is reported without a verified change", async () => {

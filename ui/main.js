@@ -26,6 +26,7 @@
     applyInFlight: false,
     undoInFlight: false,
     restoreInFlight: false,
+    clearInFlight: false,
     status: { key: "status.loading", params: {} }
   };
 
@@ -46,7 +47,8 @@
     recoveryPending: document.getElementById("recovery-pending"),
     recoveryWrites: document.getElementById("recovery-writes"),
     recoveryRestorable: document.getElementById("recovery-restorable"),
-    recoveryBlocker: document.getElementById("recovery-blocker")
+    recoveryBlocker: document.getElementById("recovery-blocker"),
+    clearHistory: document.getElementById("clear-history")
   };
 
   function t(key, params = {}) {
@@ -105,11 +107,25 @@
     );
   }
 
+  function busy() {
+    return (
+      state.applyInFlight ||
+      state.undoInFlight ||
+      state.restoreInFlight ||
+      state.clearInFlight
+    );
+  }
+
+  function terminalHistory() {
+    return state.recovery ? state.recovery.terminal_transactions || 0 : 0;
+  }
+
   function renderApplyAvailability() {
-    const busy = state.applyInFlight || state.undoInFlight || state.restoreInFlight;
-    elements.apply.disabled = busy || !writesAllowed();
-    elements.undo.disabled = busy || !state.lastChange || pendingRecovery();
-    renderBuildChange(busy);
+    const inFlight = busy();
+    elements.apply.disabled = inFlight || !writesAllowed();
+    elements.undo.disabled = inFlight || !state.lastChange || pendingRecovery();
+    elements.clearHistory.disabled = inFlight || terminalHistory() === 0;
+    renderBuildChange(inFlight);
   }
 
   function renderBuildChange(busy) {
@@ -467,14 +483,14 @@
     button.type = "button";
     button.className = "button";
     button.textContent = t("recovery.restore");
-    button.disabled = state.applyInFlight || state.undoInFlight || state.restoreInFlight;
+    button.disabled = busy();
     button.addEventListener("click", () => restoreTransaction(transaction.transaction_id));
 
     const abandon = document.createElement("button");
     abandon.type = "button";
     abandon.className = "button";
     abandon.textContent = t("recovery.abandon");
-    abandon.disabled = state.applyInFlight || state.undoInFlight || state.restoreInFlight;
+    abandon.disabled = busy();
     abandon.addEventListener("click", () => abandonTransaction(transaction));
 
     const warning = document.createElement("p");
@@ -625,9 +641,7 @@
     if (
       !invoke ||
       !state.preview ||
-      state.applyInFlight ||
-      state.undoInFlight ||
-      state.restoreInFlight ||
+      busy() ||
       !writesAllowed()
     ) {
       return;
@@ -682,9 +696,7 @@
       !invoke ||
       !state.lastChange ||
       pendingRecovery() ||
-      state.applyInFlight ||
-      state.undoInFlight ||
-      state.restoreInFlight
+      busy()
     ) {
       return;
     }
@@ -734,9 +746,7 @@
     if (
       !invoke ||
       !transactionId ||
-      state.applyInFlight ||
-      state.undoInFlight ||
-      state.restoreInFlight
+      busy()
     ) {
       return;
     }
@@ -782,9 +792,7 @@
     if (
       !invoke ||
       !plan ||
-      state.applyInFlight ||
-      state.undoInFlight ||
-      state.restoreInFlight
+      busy()
     ) {
       return;
     }
@@ -836,9 +844,7 @@
     if (
       !invoke ||
       !transaction ||
-      state.applyInFlight ||
-      state.undoInFlight ||
-      state.restoreInFlight
+      busy()
     ) {
       return;
     }
@@ -884,10 +890,49 @@
     }
   }
 
+  async function clearHistory() {
+    if (!invoke || terminalHistory() === 0 || busy()) {
+      return;
+    }
+    if (
+      typeof window.confirm === "function" &&
+      !window.confirm(t("recovery.clearHistoryConfirm"))
+    ) {
+      return;
+    }
+    state.clearInFlight = true;
+    renderApplyAvailability();
+    try {
+      const outcome = await invoke("clear_history");
+      if (outcome.outcome === "completed") {
+        state.lastChange = null;
+        state.lastAbandon = null;
+        renderChange();
+        setStatus("status.historyCleared", {
+          removed: outcome.payload.removed,
+          retained: outcome.payload.retained
+        });
+      } else if (outcome.outcome === "refused") {
+        showWriteRefusal(outcome.payload);
+      } else if (outcome.outcome === "failed") {
+        setStatus("status.commandFailed", { detail: failureText(outcome.payload) });
+      } else if (!showWorkerOutcome(outcome)) {
+        setStatus("status.unexpectedOutcome", { detail: outcome.outcome });
+      }
+    } catch (error) {
+      setStatus("status.writeFailed", { detail: String(error) });
+    } finally {
+      state.clearInFlight = false;
+      await loadRecovery();
+      renderApplyAvailability();
+    }
+  }
+
   elements.refresh.addEventListener("click", () => loadPreview());
   elements.apply.addEventListener("click", applyPreview);
   elements.undo.addEventListener("click", undoChange);
   elements.restoreAnyway.addEventListener("click", restoreAnyway);
+  elements.clearHistory.addEventListener("click", clearHistory);
   document.querySelectorAll("[data-lang]").forEach((button) => {
     button.addEventListener("click", () => setLanguage(button.dataset.lang));
   });

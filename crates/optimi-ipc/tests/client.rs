@@ -421,6 +421,25 @@ fn undo_restore_and_abandon_send_typed_domain_commands() {
 }
 
 #[test]
+fn clear_history_sends_a_typed_command_and_returns_the_counts() {
+    let reply = support::response_frame(
+        ResponseBody::ClearHistory(CommandOutcome::Completed(support::cleared_history())),
+        1,
+    );
+    let transport = FakeTransport::new(Ok(())).with_reply(reply);
+    let log = transport.log.clone();
+    let mut client = WorkerClient::new(transport);
+
+    let outcome = client.clear_history().expect("clear history replies");
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Completed(support::cleared_history())
+    );
+    assert_eq!(log.commands(), vec![Command::ClearHistory]);
+}
+
+#[test]
 fn a_worker_preview_refusal_is_not_an_apply() {
     let reviewed = support::preview("preview-1");
     let transport = FakeTransport::new(Ok(())).with_reply(support::response_frame(

@@ -4,7 +4,7 @@ use optimi_domain::command::{
     Refusal, RestoreReport,
 };
 use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
-use optimi_domain::journal::JournalStore;
+use optimi_domain::journal::{ClearedHistory, JournalStore};
 use optimi_domain::model::{Preview, VerifiedChange};
 use optimi_ipc::client::{WorkerClient, WorkerError, WorkerTransport};
 use serde::Serialize;
@@ -48,6 +48,7 @@ pub trait WorkerGateway: Send {
         transaction_id: &TransactionId,
         service: &str,
     ) -> Result<CommandOutcome<AbandonedTransaction>, WorkerError>;
+    fn clear_history(&mut self) -> Result<CommandOutcome<ClearedHistory>, WorkerError>;
     fn shutdown(&mut self);
 }
 
@@ -81,6 +82,10 @@ impl<T: WorkerTransport> WorkerGateway for WorkerClient<T> {
         service: &str,
     ) -> Result<CommandOutcome<AbandonedTransaction>, WorkerError> {
         WorkerClient::abandon(self, transaction_id, service)
+    }
+
+    fn clear_history(&mut self) -> Result<CommandOutcome<ClearedHistory>, WorkerError> {
+        WorkerClient::clear_history(self)
     }
 
     fn shutdown(&mut self) {
@@ -158,6 +163,10 @@ impl<A: SystemAdapter, J: JournalStore, W: WorkerGateway> Session<A, J, W> {
         service: &str,
     ) -> UiOutcome<AbandonedTransaction> {
         worker_outcome(self.worker.abandon(transaction_id, service))
+    }
+
+    pub fn clear_history(&mut self) -> UiOutcome<ClearedHistory> {
+        worker_outcome(self.worker.clear_history())
     }
 
     pub fn shutdown(&mut self) {

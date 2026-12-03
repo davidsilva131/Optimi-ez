@@ -7,7 +7,7 @@ use optimi_domain::command::{
     AbandonedTransaction, Consent, RecoveryStatus, Refusal, RestoreReport,
 };
 use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
-use optimi_domain::journal::ReadOnlyJournal;
+use optimi_domain::journal::{ClearedHistory, ReadOnlyJournal};
 use optimi_domain::model::{Preview, VerifiedChange};
 use optimi_ipc::client::WorkerClient;
 use optimi_ipc::pipe::{PipeSpec, PipeTransport};
@@ -115,6 +115,11 @@ fn recovery_status(state: State<'_, AppState>) -> UiOutcome<RecoveryStatus> {
     lock(&state.session).recovery_status().into()
 }
 
+#[tauri::command]
+fn clear_history(state: State<'_, AppState>) -> UiOutcome<ClearedHistory> {
+    lock(&state.session).clear_history()
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         .setup(|app| {
@@ -139,7 +144,8 @@ pub fn run() {
             restore_after_build_change,
             abandon_transaction,
             restore_all,
-            recovery_status
+            recovery_status,
+            clear_history
         ]);
     let app = builder
         .build(tauri::generate_context!())

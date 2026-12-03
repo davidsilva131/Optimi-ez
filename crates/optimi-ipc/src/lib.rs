@@ -4,6 +4,7 @@ use optimi_domain::command::{
     AbandonedTransaction, CommandOutcome, Consent, RecoveryStatus, RestoreReport,
 };
 use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
+use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{Preview, VerifiedChange};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ pub mod identity;
 #[cfg(windows)]
 pub mod pipe;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub const FRAME_LENGTH_BYTES: usize = 4;
 pub const PIPE_NAME_PREFIX: &str = "optimi-ez-worker-";
@@ -38,6 +39,7 @@ pub enum Command {
     RestoreAll,
     Abandon(AbandonRequest),
     RecoveryStatus,
+    ClearHistory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +93,7 @@ pub enum ResponseBody {
     RestoreAll(CommandOutcome<RestoreReport>),
     Abandon(CommandOutcome<AbandonedTransaction>),
     RecoveryStatus(CommandOutcome<RecoveryStatus>),
+    ClearHistory(CommandOutcome<ClearedHistory>),
     Rejected(ProtocolError),
 }
 
