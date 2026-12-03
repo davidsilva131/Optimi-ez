@@ -86,6 +86,7 @@ macro_rules! identifier_type {
 }
 
 identifier_type!(ActionId);
+identifier_type!(GuideId);
 identifier_type!(ProfileId);
 identifier_type!(PreviewId);
 identifier_type!(TransactionId);

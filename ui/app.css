@@ -176,6 +176,52 @@
     @apply text-card-title font-semibold;
   }
 
+  .profile-selector {
+    @apply mb-4 flex flex-wrap gap-2;
+  }
+
+  .profile-button {
+    @apply cursor-pointer rounded-control border border-border bg-panel-strong px-3 py-1.5 text-detail font-semibold text-muted;
+  }
+
+  .profile-button:hover:not(.active) {
+    border-color: var(--color-border-hover);
+  }
+
+  .profile-button.active {
+    @apply border-accent-border bg-accent-surface text-accent;
+  }
+
+  .profile-card {
+    @apply mb-[14px];
+  }
+
+  .guide-card {
+    @apply border-info-border bg-info-surface;
+  }
+
+  .guide-badge {
+    @apply border-info-border bg-panel text-info;
+  }
+
+  .guide-summary {
+    @apply mt-3 text-muted;
+  }
+
+  .guide-settings {
+    @apply mb-3 mt-1 text-label text-muted;
+    overflow-wrap: anywhere;
+  }
+
+  .guide-link {
+    @apply inline-block w-fit;
+    text-decoration: none;
+  }
+
+  .guide-card .evidence {
+    @apply mt-3;
+  }
+
   .eyebrow {
     @apply block text-label uppercase tracking-[0.04em] text-muted;
   }

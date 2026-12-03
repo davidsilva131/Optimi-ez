@@ -88,7 +88,7 @@ pub enum Refusal {
         current: RegistrySnapshot,
     },
     RegistryWindowsBuildChanged {
-        plan: RegistryRestorePlan,
+        plan: Box<RegistryRestorePlan>,
     },
     RestoreStateUnavailable {
         transaction_id: String,
@@ -330,6 +330,15 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_catalog(adapter: A, journal: J, catalog: Catalog) -> Self {
         Self::from_parts(adapter, journal, catalog)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_catalog_source(
+        adapter: A,
+        journal: J,
+        source: &str,
+    ) -> Result<Self, crate::catalog::CatalogError> {
+        Ok(Self::from_parts(adapter, journal, Catalog::parse(source)?))
     }
 
     fn from_parts(adapter: A, journal: J, catalog: Catalog) -> Self {
@@ -945,14 +954,14 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                     );
                     if !confirmed {
                         return CommandOutcome::Refused(Refusal::RegistryWindowsBuildChanged {
-                            plan: RegistryRestorePlan {
+                            plan: Box::new(RegistryRestorePlan {
                                 transaction_id: record.transaction_id.clone(),
                                 setting,
                                 recorded_windows: record.windows_version.clone(),
                                 current_windows: windows_version,
                                 snapshot: snapshot.clone(),
                                 current: current_read.ok(),
-                            },
+                            }),
                         });
                     }
                 }

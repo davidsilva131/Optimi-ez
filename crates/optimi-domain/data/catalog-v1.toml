@@ -1,0 +1,145 @@
+schema_version = 1
+catalog_version = "0.1"
+
+[[actions]]
+id = "game-dvr-background-recording"
+risk = "low"
+irreversible = false
+preconditions = []
+
+[actions.operation]
+kind = "registry"
+setting = "game-dvr-historical-capture"
+target = 0
+
+[actions.evidence]
+source = "Microsoft Learn: AppCaptureSettings.IsHistoricalCaptureEnabled; ElevenForum Game DVR tutorial; Windows 11 build 26300.9974 local binary review"
+url = "https://learn.microsoft.com/en-us/uwp/api/windows.media.capture.appcapturesettings.ishistoricalcaptureenabled?view=winrt-26100"
+date = "2026-12-03"
+measurement_status = "not_measured"
+claim = 'Sets HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR\HistoricalCaptureEnabled to 0 (REG_DWORD). A value already at 0 is a no-op, and no game-performance effect is claimed.'
+
+[[actions]]
+id = "spooler-no-printers"
+risk = "medium"
+irreversible = false
+preconditions = ["no_printers"]
+
+[actions.operation]
+kind = "service"
+service = "Spooler"
+
+[actions.operation.target]
+run_state = "stopped"
+start_type = "disabled"
+delayed_start = false
+
+[actions.evidence]
+source = "Microsoft Learn: Print Spooler; Optimi-ez printer precondition review"
+url = "https://learn.microsoft.com/en-us/windows/win32/printdocs/print-spooler"
+date = "2026-12-03"
+measurement_status = "not_measured"
+claim = "Stops the Print Spooler service only after EnumPrintersW reports zero local and connection queues. The action is not a performance optimization and is refused when printers are present or unknown."
+
+[[actions]]
+id = "diagtrack-privacy"
+risk = "low"
+irreversible = false
+preconditions = []
+
+[actions.operation]
+kind = "service"
+service = "DiagTrack"
+
+[actions.operation.target]
+run_state = "stopped"
+start_type = "disabled"
+delayed_start = false
+
+[actions.evidence]
+source = "Microsoft Learn: Configure Windows diagnostic data in your organization"
+url = "https://learn.microsoft.com/en-us/windows/privacy/configure-windows-diagnostic-data-in-your-organization"
+date = "2025-09-11"
+measurement_status = "not_measured"
+claim = "Disabling DiagTrack is a privacy choice. No measured effect on game performance is claimed or implied."
+
+[[guides]]
+id = "windows-search-indexing"
+title = "Windows Search indexing mode"
+summary = "Choose Enhanced or Classic indexing in Windows Settings. The catalog does not read or write any Windows Search registry value."
+settings_uri = "ms-settings:search"
+
+[guides.evidence]
+source = "Microsoft Learn: Search Policy CSP: AllowFindMyFiles; Windows 11 build 26300.9974 ACL review"
+url = "https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-search"
+date = "2026-12-03"
+measurement_status = "not_measured"
+claim = "Windows Search Enhanced or Classic indexing remains an undocumented per-user value, and the inspected SystemIndex catalog key grants Administrators no SetValue permission. This guide only opens Settings."
+
+[[profiles]]
+id = "competitive"
+version = "1"
+kind = "base"
+action_ids = ["game-dvr-background-recording", "diagtrack-privacy"]
+
+[profiles.evidence]
+source = "Optimi-ez v0.1 competitive base review"
+url = "https://github.com/davidsilva131/Optimi-ez/issues/43"
+date = "2026-12-03"
+measurement_status = "not_measured"
+claim = "Selects the reviewed Game DVR and DiagTrack actions for competitive play. No profile-level performance measurement is available."
+
+[[profiles]]
+id = "story"
+version = "1"
+kind = "base"
+action_ids = ["game-dvr-background-recording"]
+
+[profiles.evidence]
+source = "Optimi-ez v0.1 story base review"
+url = "https://github.com/davidsilva131/Optimi-ez/issues/43"
+date = "2026-12-03"
+measurement_status = "not_measured"
+claim = "Selects the reviewed Game DVR action for story games. No profile-level performance measurement is available."
+
+[[profiles]]
+id = "valorant"
+version = "1"
+kind = "game"
+base_profile_id = "competitive"
+action_ids = []
+
+[profiles.evidence]
+source = "Optimi-ez v0.1 Valorant profile review"
+url = "https://github.com/davidsilva131/Optimi-ez/issues/43"
+date = "2026-12-03"
+measurement_status = "not_measured"
+claim = "Inherits the competitive base for Valorant. No game-specific performance measurement is available."
+
+[[profiles]]
+id = "cs2"
+version = "1"
+kind = "game"
+base_profile_id = "competitive"
+action_ids = ["spooler-no-printers"]
+
+[profiles.evidence]
+source = "Optimi-ez v0.1 CS2 profile review"
+url = "https://github.com/davidsilva131/Optimi-ez/issues/43"
+date = "2026-12-03"
+measurement_status = "not_measured"
+claim = "Inherits the competitive base for CS2 and adds the reviewed Print Spooler action, which remains gated on confirmed printer absence. No game-specific performance measurement is available."
+
+[[profiles]]
+id = "lol"
+version = "1"
+kind = "game"
+base_profile_id = "story"
+action_ids = ["diagtrack-privacy"]
+
+[profiles.evidence]
+source = "Optimi-ez v0.1 League of Legends profile review"
+url = "https://github.com/davidsilva131/Optimi-ez/issues/43"
+date = "2026-12-03"
+measurement_status = "not_measured"
+claim = "Inherits the story base for League of Legends and adds the reviewed DiagTrack privacy action. No game-specific measurement is available."

@@ -13,7 +13,10 @@ const elementIds = [
   "catalog-version",
   "platform-badge",
   "status",
+  "profile-selector",
+  "profile-evidence",
   "action-list",
+  "guide-list",
   "refresh",
   "apply",
   "change-summary",
@@ -155,11 +158,49 @@ function findAll(root, predicate) {
   return found;
 }
 
-function previewFixture() {
+function evidenceFixture(claim = "Bounded test claim.") {
+  return {
+    source: "Test source",
+    url: "https://example.test/evidence",
+    date: "2026-12-03",
+    measurement: "not_measured",
+    claim
+  };
+}
+
+function guideFixture(overrides = {}) {
+  return {
+    id: "windows-search-indexing",
+    title: "Windows Search indexing mode",
+    summary: "Choose Enhanced or Classic indexing in Windows Settings.",
+    settings_uri: "ms-settings:search",
+    evidence: evidenceFixture("The guide only opens Settings."),
+    ...overrides
+  };
+}
+
+function overviewFixture(overrides = {}) {
+  const profileIds = ["competitive", "story", "valorant", "cs2", "lol"];
+  return {
+    catalog_version: "0.1",
+    profiles: profileIds.map((id, index) => ({
+      id,
+      version: "1",
+      kind: index < 2 ? "base" : "game",
+      base_profile_id: index < 2 ? null : id === "lol" ? "story" : "competitive",
+      action_ids: [],
+      evidence: evidenceFixture("No profile-level performance measurement is available.")
+    })),
+    guides: [guideFixture()],
+    ...overrides
+  };
+}
+
+function previewFixture(overrides = {}) {
   return {
     id: "preview-1",
     profile_id: "competitive",
-    catalog_version: "2026.1",
+    catalog_version: "0.1",
     platform: "supported",
     windows_version: {
       state: "observed",
@@ -167,7 +208,8 @@ function previewFixture() {
     },
     interactive_identity: { state: "observed", value: { account: "david", domain: null } },
     active_power_plan: { state: "unavailable", failure: { kind: "access_denied" } },
-    actions: []
+    actions: [],
+    ...overrides
   };
 }
 
@@ -254,6 +296,7 @@ async function createHarness(handlers, options = {}) {
 
 const readyPreview = () =>
   createHarness({
+    catalog_overview: overviewFixture(),
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus())
   });
@@ -1086,6 +1129,150 @@ test("a worker that dies during undo is reported and the change stays unverified
     "DiagTrack is verified at Stopped / Disabled. Transaction tx-9."
   );
   assert.equal(harness.elements.get("undo").disabled, false);
+});
+
+test("the profile selector offers the five built-in profiles in both languages", async () => {
+  const harness = await readyPreview();
+  const selector = harness.elements.get("profile-selector");
+  let buttons = findAll(selector, (element) => element.tagName === "button");
+  assert.deepEqual(
+    buttons.map((button) => button.textContent),
+    ["Competitive", "Story", "Valorant", "CS2", "League of Legends"]
+  );
+  assert.equal(buttons.filter((button) => button.classList.contains("active")).length, 1);
+  assert.equal(buttons[0].classList.contains("active"), true);
+
+  harness.switchLanguage("es");
+  buttons = findAll(selector, (element) => element.tagName === "button");
+  assert.deepEqual(
+    buttons.map((button) => button.textContent),
+    ["Competitivo", "Historia", "Valorant", "CS2", "League of Legends"]
+  );
+  assert.equal(buttons[0].classList.contains("active"), true);
+});
+
+test("selecting a profile previews that profile and moves the active state", async () => {
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: (args) =>
+      completed(previewFixture({ id: "preview-" + args.profileId, profile_id: args.profileId })),
+    recovery_status: completed(recoveryStatus())
+  });
+  const selector = harness.elements.get("profile-selector");
+  const valorant = findAll(selector, (element) => element.tagName === "button").find(
+    (button) => button.textContent === "Valorant"
+  );
+  valorant.click();
+  await settle();
+
+  const lastPreview = harness.calls.filter((call) => call.command === "preview_profile").at(-1);
+  assert.equal(lastPreview.args.profileId, "valorant");
+  assert.equal(harness.elements.get("status").textContent, "Preview generated from the live system.");
+  const buttons = findAll(selector, (element) => element.tagName === "button");
+  const active = buttons.filter((button) => button.classList.contains("active"));
+  assert.equal(active.length, 1);
+  assert.equal(active[0].textContent, "Valorant");
+});
+
+test("a registry action shows evidence risk applicability and the game dvr no-op", async () => {
+  const action = {
+    action_id: "game-dvr-background-recording",
+    risk: "low",
+    evidence: evidenceFixture("Sets HistoricalCaptureEnabled to 0."),
+    operation: {
+      kind: "registry",
+      setting: "game-dvr-historical-capture",
+      target: { value_type: "dword", bytes: [0, 0, 0, 0] }
+    },
+    observed: {
+      state: "observed",
+      value: {
+        kind: "registry",
+        snapshot: { state: "present", value: { value_type: "dword", bytes: [0, 0, 0, 0] } }
+      }
+    },
+    disposition: "no_op",
+    reason: "already_at_target"
+  };
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: completed(previewFixture({ actions: [action] })),
+    recovery_status: completed(recoveryStatus())
+  });
+  const list = harness.elements.get("action-list");
+
+  assert.equal(
+    findAll(list, (element) => element.textContent === "game-dvr-background-recording").length,
+    1
+  );
+  assert.equal(
+    findAll(list, (element) => element.textContent === "game-dvr-historical-capture").length,
+    2
+  );
+  assert.equal(findAll(list, (element) => element.textContent === "DWORD 0").length, 2);
+  assert.equal(findAll(list, (element) => element.textContent === "No-op").length, 1);
+  assert.equal(findAll(list, (element) => element.textContent === "Low").length, 1);
+  assert.equal(
+    findAll(list, (element) => element.textContent === "Sets HistoricalCaptureEnabled to 0.")
+      .length,
+    1
+  );
+  assert.equal(
+    findAll(
+      list,
+      (element) => element.textContent === "The observed state already matches the target."
+    ).length,
+    1
+  );
+  assert.equal(
+    findAll(
+      harness.elements.get("profile-evidence"),
+      (element) =>
+        element.textContent === "No profile-level performance measurement is available."
+    ).length,
+    1
+  );
+});
+
+test("the windows search guide renders as an informational card that links to settings", async () => {
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: completed(previewFixture()),
+    recovery_status: completed(recoveryStatus())
+  });
+  const guideList = harness.elements.get("guide-list");
+
+  const link = findAll(guideList, (element) => element.tagName === "a")[0];
+  assert.equal(link.href, "ms-settings:search");
+  assert.equal(link.textContent, "Open Windows Settings");
+  assert.equal(
+    findAll(guideList, (element) => element.textContent === "Windows Search indexing mode").length,
+    1
+  );
+  assert.equal(findAll(guideList, (element) => element.textContent === "No changes").length, 1);
+  assert.equal(
+    findAll(guideList, (element) => element.textContent === "Settings link: ms-settings:search")
+      .length,
+    1
+  );
+  assert.equal(
+    findAll(
+      harness.elements.get("action-list"),
+      (element) => element.textContent === "Windows Search indexing mode"
+    ).length,
+    0
+  );
+
+  harness.switchLanguage("es");
+  assert.equal(
+    findAll(guideList, (element) => element.textContent === "Abrir Configuración de Windows")
+      .length,
+    1
+  );
+  assert.equal(
+    findAll(guideList, (element) => element.textContent === "Sin cambios").length,
+    1
+  );
 });
 
 test("english and spanish dictionaries carry the same keys and placeholders", async () => {
