@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -262,7 +262,8 @@ struct RecordingJournal {
     records: Arc<Mutex<Vec<JournalRecord>>>,
     events: Arc<Mutex<Vec<String>>>,
     fail_append: Arc<AtomicBool>,
-    fail_update: Arc<AtomicBool>,
+    fail_update_from: Arc<AtomicUsize>,
+    update_attempts: Arc<AtomicUsize>,
     fail_read: Arc<AtomicBool>,
 }
 
@@ -272,7 +273,8 @@ impl RecordingJournal {
             records: Arc::new(Mutex::new(Vec::new())),
             events,
             fail_append: Arc::new(AtomicBool::new(false)),
-            fail_update: Arc::new(AtomicBool::new(false)),
+            fail_update_from: Arc::new(AtomicUsize::new(usize::MAX)),
+            update_attempts: Arc::new(AtomicUsize::new(0)),
             fail_read: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -282,7 +284,14 @@ impl RecordingJournal {
     }
 
     fn fail_updates(&self) {
-        self.fail_update.store(true, Ordering::SeqCst);
+        self.update_attempts.store(0, Ordering::SeqCst);
+        self.fail_update_from.store(0, Ordering::SeqCst);
+    }
+
+    fn fail_updates_after(&self, successful_updates: usize) {
+        self.update_attempts.store(0, Ordering::SeqCst);
+        self.fail_update_from
+            .store(successful_updates, Ordering::SeqCst);
     }
 
     fn fail_reads(&self) {
@@ -305,7 +314,8 @@ impl JournalStore for RecordingJournal {
     }
 
     fn update(&self, record: JournalRecord) -> Result<(), JournalError> {
-        if self.fail_update.load(Ordering::SeqCst) {
+        let attempt = self.update_attempts.fetch_add(1, Ordering::SeqCst);
+        if attempt >= self.fail_update_from.load(Ordering::SeqCst) {
             return Err(JournalError::Io);
         }
         let mut records = lock(&self.records);
@@ -1280,6 +1290,87 @@ fn undo_reports_recovery_required_when_restore_cannot_be_verified() {
 }
 
 #[test]
+fn restore_reports_recovery_required_when_the_rewrite_fails() {
+    let adapter = ready_adapter();
+    let (domain, journal) = recording_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    adapter.set_write_mode(WriteMode::Fail(WriteFailure::AccessDenied));
+
+    let outcome = domain.undo(&change.transaction_id);
+
+    let CommandOutcome::RecoveryRequired(status) = outcome else {
+        panic!("expected recovery required, got {outcome:?}");
+    };
+    assert_eq!(pending_ids(&status), vec![change.transaction_id.as_str()]);
+    assert_eq!(adapter.write_count(), 2);
+    assert_eq!(
+        adapter
+            .service_state("DiagTrack")
+            .expect("service remains readable"),
+        target_state()
+    );
+    let records = journal.snapshot();
+    assert_eq!(records[0].state, TransactionState::RecoveryRequired);
+    assert_eq!(records[0].observed, Observation::observed(target_state()));
+}
+
+#[test]
+fn restore_fails_without_writing_when_restoring_cannot_be_journaled() {
+    let adapter = ready_adapter();
+    let (domain, journal) = recording_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    journal.fail_updates();
+
+    let outcome = domain.undo(&change.transaction_id);
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Failed(CommandFailure::JournalWrite)
+    );
+    assert_eq!(adapter.write_count(), 1);
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Verified);
+}
+
+#[test]
+fn restore_reports_recovery_required_when_the_restored_state_cannot_be_journaled() {
+    let adapter = ready_adapter();
+    let (domain, journal) = recording_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    journal.fail_updates_after(1);
+
+    let outcome = domain.undo(&change.transaction_id);
+
+    let CommandOutcome::RecoveryRequired(status) = outcome else {
+        panic!("expected recovery required, got {outcome:?}");
+    };
+    assert_eq!(pending_ids(&status), vec![change.transaction_id.as_str()]);
+    assert_eq!(
+        status.pending_transactions[0].state,
+        TransactionState::RecoveryRequired
+    );
+    assert_eq!(
+        status.pending_transactions[0].observed,
+        Observation::observed(running_automatic())
+    );
+    assert_eq!(adapter.write_count(), 2);
+    assert_eq!(
+        adapter
+            .service_state("DiagTrack")
+            .expect("service remains readable"),
+        running_automatic()
+    );
+    let records = journal.snapshot();
+    assert_eq!(records[0].state, TransactionState::Restoring);
+    assert_eq!(records[0].observed, Observation::observed(target_state()));
+}
+
+#[test]
 fn undo_refuses_an_unknown_transaction() {
     let adapter = ready_adapter();
     let (domain, _journal) = recording_domain(adapter.clone());
@@ -1738,6 +1829,38 @@ fn a_pending_transaction_is_restorable_after_the_service_restarts() {
 }
 
 #[test]
+fn a_transaction_journaled_before_its_write_is_marked_restored_after_a_restart() {
+    let path = temporary_journal_path();
+    let adapter = ready_adapter();
+    FileJournal::new(&path, journal_key())
+        .append(journaled_transaction("tx-1", TransactionState::Applying))
+        .expect("interrupted transaction is journaled");
+    let domain = DomainService::new(adapter.clone(), FileJournal::new(&path, journal_key()));
+    let transaction_id = TransactionId::parse("tx-1").expect("transaction id is valid");
+
+    let restored = completed_change(domain.restore_transaction(&transaction_id));
+
+    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(adapter.write_count(), 0);
+    assert_eq!(
+        adapter
+            .service_state("DiagTrack")
+            .expect("service remains readable"),
+        running_automatic()
+    );
+    let records = FileJournal::new(&path, journal_key())
+        .records()
+        .expect("journal reads");
+    assert_eq!(records[0].state, TransactionState::Restored);
+    assert_eq!(
+        records[0].observed,
+        Observation::observed(running_automatic())
+    );
+    assert!(completed_status(domain.recovery_status()).writes_permitted);
+    remove_journal(&path);
+}
+
+#[test]
 fn apply_refuses_a_transient_service_state_before_writing() {
     let adapter = FakeSystemAdapter::new().with_service(
         "DiagTrack",
@@ -1833,6 +1956,65 @@ fn restore_recovers_a_partial_write_the_journal_observed() {
     );
     assert_eq!(adapter.write_count(), 1);
     assert_eq!(journal.snapshot()[0].state, TransactionState::Restored);
+}
+
+#[test]
+fn restore_journals_restoring_before_the_rewrite() {
+    let adapter = ready_adapter();
+    let (domain, journal) = recording_domain(adapter.clone());
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    let blocking = adapter.block_writes();
+    let domain = Arc::new(domain);
+    let transaction_id = change.transaction_id.clone();
+    let handle = thread::spawn(move || domain.undo(&transaction_id));
+    blocking.entered.wait();
+
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Restoring);
+
+    blocking.release.wait();
+    let restored = completed_change(handle.join().expect("restore thread must finish"));
+    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(adapter.write_count(), 2);
+    assert_eq!(
+        adapter
+            .service_state("DiagTrack")
+            .expect("service remains readable"),
+        running_automatic()
+    );
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Restored);
+}
+
+#[test]
+fn restore_all_recovers_a_transaction_interrupted_after_restoring_was_journaled() {
+    let adapter = FakeSystemAdapter::new().with_service("DiagTrack", target_state());
+    let journal = RecordingJournal::new(adapter.events());
+    journal
+        .append(journaled_service_transaction(
+            "tx-1",
+            "DiagTrack",
+            running_automatic(),
+            target_state(),
+            TransactionState::Restoring,
+            target_state(),
+        ))
+        .expect("interrupted restore is journaled");
+    let domain = DomainService::new(adapter.clone(), journal.clone());
+
+    let report = completed_report(domain.restore_all());
+
+    assert_eq!(report.restored.len(), 1);
+    assert_eq!(report.restored[0].verified_state, running_automatic());
+    assert!(report.blocked.is_empty());
+    assert_eq!(adapter.write_count(), 1);
+    assert_eq!(
+        adapter
+            .service_state("DiagTrack")
+            .expect("service remains readable"),
+        running_automatic()
+    );
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Restored);
+    assert!(completed_status(domain.recovery_status()).writes_permitted);
 }
 
 #[test]
