@@ -31,6 +31,7 @@
   --color-border-hover: #3a4658;
   --color-primary-surface: #163027;
   --color-claim: #c8d1de;
+  --color-focus: #7dd3fc;
 
   --text-page: 22px;
   --text-page--line-height: 1.5;
@@ -71,6 +72,15 @@
   dl,
   dd {
     margin: 0;
+  }
+
+  :where(button, a[href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])):focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+
+  .lang-switch button:focus-visible {
+    outline-offset: -4px;
   }
 }
 
