@@ -1,5 +1,6 @@
 pub mod journal;
 pub mod journal_key;
+mod printers;
 mod registry;
 mod security;
 
@@ -8,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::model::{
-    ActivePowerPlan, AntiCheatState, ReadFailure, ServiceRunState, ServiceStartType, ServiceState,
-    WindowsIdentity, WindowsProductType, WindowsVersion, WriteFailure,
+    ActivePowerPlan, AntiCheatState, PrinterPresence, ReadFailure, ServiceRunState,
+    ServiceStartType, ServiceState, WindowsIdentity, WindowsProductType, WindowsVersion,
+    WriteFailure,
 };
 use optimi_domain::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
@@ -148,6 +150,10 @@ impl SystemAdapter for WindowsSystemAdapter {
             }
         }
         Ok(AntiCheatState { active, installed })
+    }
+
+    fn printer_presence(&self) -> PrinterPresence {
+        printers::presence()
     }
 
     fn write_service_state(&self, service: &str, target: ServiceState) -> Result<(), WriteFailure> {

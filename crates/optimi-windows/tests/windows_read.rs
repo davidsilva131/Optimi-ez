@@ -28,6 +28,7 @@ fn reads_real_windows_state_without_writing() {
     let service = adapter
         .service_state("DiagTrack")
         .expect("DiagTrack service state must be readable");
+    let printers = adapter.printer_presence();
 
     println!(
         "windows={}.{}.{}",
@@ -39,4 +40,5 @@ fn reads_real_windows_state_without_writing() {
         "diagtrack run_state={:?} start_type={:?}",
         service.run_state, service.start_type
     );
+    println!("printers={printers:?}");
 }

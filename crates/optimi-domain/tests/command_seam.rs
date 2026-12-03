@@ -18,9 +18,10 @@ use optimi_domain::journal::{
 };
 use optimi_domain::model::{
     ActivePowerPlan, AntiCheatState, Disposition, DispositionReason, Evidence, Gate,
-    MeasurementStatus, Observation, Operation, OperationSnapshot, PlatformSupport, Preview,
-    ReadFailure, Risk, ServiceRunState, ServiceSnapshot, ServiceStartType, ServiceState,
-    VerifiedChange, WindowsIdentity, WindowsProductType, WindowsVersion, WriteFailure,
+    MeasurementStatus, Observation, Operation, OperationSnapshot, PlatformSupport, Precondition,
+    Preview, PrinterPresence, ReadFailure, Risk, ServiceRunState, ServiceSnapshot,
+    ServiceStartType, ServiceState, VerifiedChange, WindowsIdentity, WindowsProductType,
+    WindowsVersion, WriteFailure,
 };
 use optimi_domain::registry::{
     RegistryData, RegistrySettingId, RegistrySnapshot, RegistryValueType,
@@ -72,6 +73,7 @@ struct FakeInner {
     services: HashMap<String, Result<ServiceState, ReadFailure>>,
     registry: HashMap<RegistrySettingId, Result<RegistrySnapshot, ReadFailure>>,
     anti_cheat: Result<AntiCheatState, ReadFailure>,
+    printers: PrinterPresence,
     write_mode: WriteMode,
     registry_write_mode: WriteMode,
     registry_delete_mode: WriteMode,
@@ -87,6 +89,7 @@ struct FakeSystemAdapter {
     writes: Arc<Mutex<Vec<ServiceWrite>>>,
     registry_writes: Arc<Mutex<Vec<RegistryWrite>>>,
     events: Arc<Mutex<Vec<String>>>,
+    printer_reads: Arc<AtomicUsize>,
     blocking: Arc<Mutex<Option<Arc<BlockingWrite>>>>,
 }
 
@@ -114,6 +117,7 @@ impl FakeSystemAdapter {
                     active: false,
                     installed: false,
                 }),
+                printers: PrinterPresence::None,
                 write_mode: WriteMode::Apply,
                 registry_write_mode: WriteMode::Apply,
                 registry_delete_mode: WriteMode::Apply,
@@ -125,6 +129,7 @@ impl FakeSystemAdapter {
             writes: Arc::new(Mutex::new(Vec::new())),
             registry_writes: Arc::new(Mutex::new(Vec::new())),
             events: Arc::new(Mutex::new(Vec::new())),
+            printer_reads: Arc::new(AtomicUsize::new(0)),
             blocking: Arc::new(Mutex::new(None)),
         }
     }
@@ -163,6 +168,11 @@ impl FakeSystemAdapter {
 
     fn with_anti_cheat(self, state: AntiCheatState) -> Self {
         lock(&self.inner).anti_cheat = Ok(state);
+        self
+    }
+
+    fn with_printers(self, presence: PrinterPresence) -> Self {
+        lock(&self.inner).printers = presence;
         self
     }
 
@@ -232,6 +242,14 @@ impl FakeSystemAdapter {
         lock(&self.inner).anti_cheat = Err(failure);
     }
 
+    fn set_printers(&self, presence: PrinterPresence) {
+        lock(&self.inner).printers = presence;
+    }
+
+    fn printer_read_count(&self) -> usize {
+        self.printer_reads.load(Ordering::SeqCst)
+    }
+
     fn set_write_mode(&self, mode: WriteMode) {
         lock(&self.inner).write_mode = mode;
     }
@@ -283,6 +301,12 @@ impl SystemAdapter for FakeSystemAdapter {
 
     fn anti_cheat_state(&self) -> Result<AntiCheatState, ReadFailure> {
         lock(&self.inner).anti_cheat
+    }
+
+    fn printer_presence(&self) -> PrinterPresence {
+        lock(&self.events).push("printers".to_owned());
+        self.printer_reads.fetch_add(1, Ordering::SeqCst);
+        lock(&self.inner).printers
     }
 
     fn write_service_state(&self, service: &str, target: ServiceState) -> Result<(), WriteFailure> {
@@ -733,6 +757,20 @@ fn catalog_action(id: &str, service: &str, target: ServiceState) -> CatalogActio
             service: service.to_owned(),
             target,
         },
+        preconditions: Vec::new(),
+        evidence: fixture_evidence(),
+    }
+}
+
+fn catalog_spooler_action() -> CatalogAction {
+    CatalogAction {
+        id: ActionId::parse("spooler-no-printers").expect("action id is valid"),
+        risk: Risk::Low,
+        operation: Operation::Service {
+            service: "Spooler".to_owned(),
+            target: target_state(),
+        },
+        preconditions: vec![Precondition::NoPrinters],
         evidence: fixture_evidence(),
     }
 }
@@ -746,6 +784,7 @@ fn catalog_registry_action(
         id: ActionId::parse(id).expect("action id is valid"),
         risk: Risk::Low,
         operation: Operation::Registry { setting, target },
+        preconditions: Vec::new(),
         evidence: fixture_evidence(),
     }
 }
@@ -3597,4 +3636,167 @@ fn restore_restores_a_pending_registry_transaction() {
     );
     assert_eq!(journal.snapshot()[0].state, TransactionState::Restored);
     assert!(completed_status(domain.recovery_status()).writes_permitted);
+}
+
+fn spooler_domain(
+    adapter: FakeSystemAdapter,
+) -> (
+    DomainService<FakeSystemAdapter, RecordingJournal>,
+    RecordingJournal,
+) {
+    let journal = RecordingJournal::new(adapter.events());
+    let domain = DomainService::with_catalog(
+        adapter,
+        journal.clone(),
+        catalog_with(vec![catalog_spooler_action()]),
+    );
+    (domain, journal)
+}
+
+fn spooler_adapter(presence: PrinterPresence) -> FakeSystemAdapter {
+    FakeSystemAdapter::new()
+        .with_service("Spooler", running_automatic())
+        .with_printers(presence)
+}
+
+#[test]
+fn preview_marks_spooler_applicable_only_when_no_printers_are_confirmed() {
+    let adapter = spooler_adapter(PrinterPresence::None);
+    let (domain, _journal) = spooler_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+
+    assert_eq!(preview.actions[0].disposition, Disposition::Applicable);
+    assert_eq!(preview.actions[0].reason, DispositionReason::TargetDiffers);
+    assert_eq!(adapter.printer_read_count(), 1);
+}
+
+#[test]
+fn preview_blocks_spooler_when_printers_are_present() {
+    let adapter = spooler_adapter(PrinterPresence::Present);
+    let (domain, _journal) = spooler_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+
+    assert_eq!(preview.actions[0].disposition, Disposition::Blocked);
+    assert_eq!(
+        preview.actions[0].reason,
+        DispositionReason::PrintersPresent
+    );
+    assert_eq!(
+        preview.actions[0].observed,
+        Observation::observed(service_snapshot(running_automatic()))
+    );
+}
+
+#[test]
+fn preview_reports_unknown_printer_state_as_not_applicable() {
+    let adapter = spooler_adapter(PrinterPresence::Unknown);
+    let (domain, _journal) = spooler_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+
+    assert_eq!(preview.actions[0].disposition, Disposition::Unknown);
+    assert_eq!(
+        preview.actions[0].reason,
+        DispositionReason::PrinterStateUnknown
+    );
+}
+
+#[test]
+fn apply_stops_spooler_only_after_reconfirming_no_printers() {
+    let adapter = spooler_adapter(PrinterPresence::None);
+    let (domain, journal) = spooler_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+
+    assert_eq!(service_state_of(&change), target_state());
+    assert_eq!(adapter.write_count(), 1);
+    assert_eq!(adapter.printer_read_count(), 2);
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Verified);
+}
+
+#[test]
+fn apply_refuses_and_writes_nothing_when_printers_appear_after_preview() {
+    let adapter = spooler_adapter(PrinterPresence::None);
+    let (domain, journal) = spooler_domain(adapter.clone());
+    let preview = completed_preview(domain.preview(&profile()));
+    assert_eq!(preview.actions[0].disposition, Disposition::Applicable);
+
+    adapter.set_printers(PrinterPresence::Present);
+    let outcome = domain.apply(&preview.id, &consent(&preview));
+
+    assert_eq!(outcome, CommandOutcome::Refused(Refusal::PrintersPresent));
+    assert_eq!(adapter.write_count(), 0);
+    assert_eq!(adapter.printer_read_count(), 2);
+    assert!(journal.snapshot().is_empty());
+}
+
+#[test]
+fn apply_refuses_and_writes_nothing_when_printer_state_turns_unknown_after_preview() {
+    let adapter = spooler_adapter(PrinterPresence::None);
+    let (domain, journal) = spooler_domain(adapter.clone());
+    let preview = completed_preview(domain.preview(&profile()));
+    assert_eq!(preview.actions[0].disposition, Disposition::Applicable);
+
+    adapter.set_printers(PrinterPresence::Unknown);
+    let outcome = domain.apply(&preview.id, &consent(&preview));
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Refused(Refusal::PrinterStateUnknown)
+    );
+    assert_eq!(adapter.write_count(), 0);
+    assert_eq!(adapter.printer_read_count(), 2);
+    assert!(journal.snapshot().is_empty());
+}
+
+#[test]
+fn apply_refuses_a_preview_that_was_blocked_by_printers() {
+    let adapter = spooler_adapter(PrinterPresence::Present);
+    let (domain, journal) = spooler_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let outcome = domain.apply(&preview.id, &consent(&preview));
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Refused(Refusal::NoApplicableAction {
+            preview_id: preview.id.to_string()
+        })
+    );
+    assert_eq!(adapter.write_count(), 0);
+    assert_eq!(adapter.printer_read_count(), 1);
+    assert!(journal.snapshot().is_empty());
+}
+
+#[test]
+fn apply_refuses_a_preview_whose_printer_state_was_unknown() {
+    let adapter = spooler_adapter(PrinterPresence::Unknown);
+    let (domain, journal) = spooler_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let outcome = domain.apply(&preview.id, &consent(&preview));
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Refused(Refusal::NoApplicableAction {
+            preview_id: preview.id.to_string()
+        })
+    );
+    assert_eq!(adapter.write_count(), 0);
+    assert_eq!(adapter.printer_read_count(), 1);
+    assert!(journal.snapshot().is_empty());
+}
+
+#[test]
+fn actions_without_the_printer_precondition_never_query_printers() {
+    let adapter = ready_adapter();
+    let (domain, _journal) = recording_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    completed_change(domain.apply(&preview.id, &consent(&preview)));
+
+    assert_eq!(adapter.printer_read_count(), 0);
 }

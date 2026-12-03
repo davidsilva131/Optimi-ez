@@ -9,6 +9,7 @@ optimi-domain = { workspace = true }
 windows = { version = "0.62", features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
+    "Win32_Graphics_Printing",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
