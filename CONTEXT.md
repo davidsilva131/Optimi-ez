@@ -12,12 +12,20 @@ _Avoid_: preset, tweak pack.
 A shared profile named `competitive` or `story` from which a game profile inherits.
 _Avoid_: global profile, template (when referring to either named base profile).
 
+**Catalog Entry**:
+A reviewed item in the closed catalog. It is either an Action that can propose a bounded Windows write or a Guide that provides evidence and a user-navigation link without writing.
+_Avoid_: arbitrary operation, command.
+
 **Action**:
-A catalog entry describing one permitted Windows change, its risk, conditions, and evidence. An action is not an arbitrary instruction written by the user.
+A catalog entry describing one permitted Windows change, its risk, conditions, and evidence. Only actions enter a profile's action IDs and the preview/apply/undo flow.
 _Avoid_: tweak, command.
 
+**Guide**:
+A non-writing catalog entry containing bounded evidence and a link for the person to open a Windows Settings page. A guide cannot declare an operation or write target.
+_Avoid_: Action (when referring to a guide), setting change.
+
 **Closed Catalog**:
-The reviewed set of actions the application may propose. Profiles may reference catalog actions but cannot define new operations.
+The reviewed set of Actions and Guides the application may present. Profiles may reference actions but cannot define new operations; only actions can cause application writes.
 _Avoid_: remote catalog, action plugin.
 
 **Windows Identity**:
@@ -53,7 +61,7 @@ _Avoid_: applied optimization, empty change.
 ## Evidence
 
 **Evidence Field**:
-Required information for each action and profile that identifies a source, link, and date, or explicitly records that no measurement is available. It does not by itself authorize a performance promise or percentage.
+Required information for each action, guide, and profile that identifies a source, link, and date, or explicitly records that no measurement is available. It does not by itself authorize a performance promise or percentage.
 _Avoid_: performance claim, implied benchmark.
 
 **Measurement Pair**:
