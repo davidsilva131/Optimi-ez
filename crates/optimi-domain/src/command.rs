@@ -12,8 +12,8 @@ use crate::journal::{
 };
 use crate::model::{
     ActionPreview, Disposition, DispositionReason, Gate, Observation, Operation, OperationSnapshot,
-    PlatformSupport, Preview, ReadFailure, ServiceRunState, ServiceSnapshot, ServiceStartType,
-    ServiceState, VerifiedChange, WindowsVersion, WriteFailure,
+    PlatformSupport, Precondition, Preview, PrinterPresence, ReadFailure, ServiceRunState,
+    ServiceSnapshot, ServiceStartType, ServiceState, VerifiedChange, WindowsVersion, WriteFailure,
 };
 use crate::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 
@@ -61,6 +61,8 @@ pub enum Refusal {
     GateReadFailed {
         gate: Gate,
     },
+    PrintersPresent,
+    PrinterStateUnknown,
     WriteInProgress,
     UnknownTransaction {
         transaction_id: String,
@@ -455,6 +457,9 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
         };
         if let Err(refusal) = self.check_anti_cheat() {
             return CommandOutcome::Refused(refusal);
+        }
+        if let Some(failure) = self.precondition_failure(&action.preconditions) {
+            return CommandOutcome::Refused(failure.refusal());
         }
         let interactive_identity = match self.adapter.interactive_identity() {
             Ok(identity) => identity,
@@ -1052,33 +1057,41 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
     }
 
     fn action_preview(&self, action: &CatalogAction, platform: PlatformSupport) -> ActionPreview {
-        match &action.operation {
+        let (observed, disposition, reason) = match &action.operation {
             Operation::Service { service, target } => {
                 let observed = self.observe_service(service);
                 let (disposition, reason) = disposition_for(platform, &observed, *target);
-                ActionPreview {
-                    action_id: action.id.clone(),
-                    risk: action.risk,
-                    evidence: action.evidence.clone(),
-                    operation: action.operation.clone(),
-                    observed: observed.map(|state| OperationSnapshot::Service { state }),
+                (
+                    observed.map(|state| OperationSnapshot::Service { state }),
                     disposition,
                     reason,
-                }
+                )
             }
             Operation::Registry { setting, target } => {
                 let observed = self.observe_registry(*setting);
                 let (disposition, reason) = registry_disposition(platform, &observed, target);
-                ActionPreview {
-                    action_id: action.id.clone(),
-                    risk: action.risk,
-                    evidence: action.evidence.clone(),
-                    operation: action.operation.clone(),
-                    observed: observed.map(|snapshot| OperationSnapshot::Registry { snapshot }),
+                (
+                    observed.map(|snapshot| OperationSnapshot::Registry { snapshot }),
                     disposition,
                     reason,
-                }
+                )
             }
+        };
+        let (disposition, reason) = match platform {
+            PlatformSupport::Supported => self
+                .precondition_failure(&action.preconditions)
+                .map(PreconditionFailure::disposition)
+                .unwrap_or((disposition, reason)),
+            PlatformSupport::Unsupported | PlatformSupport::Unknown => (disposition, reason),
+        };
+        ActionPreview {
+            action_id: action.id.clone(),
+            risk: action.risk,
+            evidence: action.evidence.clone(),
+            operation: action.operation.clone(),
+            observed,
+            disposition,
+            reason,
         }
     }
 
@@ -1104,6 +1117,18 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 gate: Gate::AntiCheat,
             }),
         }
+    }
+
+    fn precondition_failure(&self, preconditions: &[Precondition]) -> Option<PreconditionFailure> {
+        preconditions
+            .iter()
+            .find_map(|precondition| match precondition {
+                Precondition::NoPrinters => match self.adapter.printer_presence() {
+                    PrinterPresence::None => None,
+                    PrinterPresence::Present => Some(PreconditionFailure::PrintersPresent),
+                    PrinterPresence::Unknown => Some(PreconditionFailure::PrinterStateUnknown),
+                },
+            })
     }
 
     fn observe_service(&self, service: &str) -> Observation<ServiceState> {
@@ -1376,6 +1401,30 @@ impl PreparedChange {
             Self::Registry { target, .. } => OperationSnapshot::Registry {
                 snapshot: RegistrySnapshot::present(target.clone()),
             },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreconditionFailure {
+    PrintersPresent,
+    PrinterStateUnknown,
+}
+
+impl PreconditionFailure {
+    fn disposition(self) -> (Disposition, DispositionReason) {
+        match self {
+            Self::PrintersPresent => (Disposition::Blocked, DispositionReason::PrintersPresent),
+            Self::PrinterStateUnknown => {
+                (Disposition::Unknown, DispositionReason::PrinterStateUnknown)
+            }
+        }
+    }
+
+    fn refusal(self) -> Refusal {
+        match self {
+            Self::PrintersPresent => Refusal::PrintersPresent,
+            Self::PrinterStateUnknown => Refusal::PrinterStateUnknown,
         }
     }
 }

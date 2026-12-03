@@ -11,8 +11,8 @@ use optimi_domain::journal::{
 };
 use optimi_domain::model::{
     ActivePowerPlan, AntiCheatState, Observation, Operation, OperationSnapshot, Preview,
-    ReadFailure, ServiceRunState, ServiceStartType, ServiceState, VerifiedChange, WindowsIdentity,
-    WindowsProductType, WindowsVersion, WriteFailure,
+    PrinterPresence, ReadFailure, ServiceRunState, ServiceStartType, ServiceState, VerifiedChange,
+    WindowsIdentity, WindowsProductType, WindowsVersion, WriteFailure,
 };
 use optimi_domain::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 use optimi_ez::session::{Session, UiOutcome};
@@ -116,6 +116,10 @@ impl SystemAdapter for FakeAdapter {
             active: false,
             installed: false,
         })
+    }
+
+    fn printer_presence(&self) -> PrinterPresence {
+        PrinterPresence::None
     }
 
     fn write_service_state(&self, _: &str, _: ServiceState) -> Result<(), WriteFailure> {

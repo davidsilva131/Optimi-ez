@@ -1,6 +1,7 @@
 use crate::id::{ActionId, ProfileId};
 use crate::model::{
-    Evidence, MeasurementStatus, Operation, Risk, ServiceRunState, ServiceStartType, ServiceState,
+    Evidence, MeasurementStatus, Operation, Precondition, Risk, ServiceRunState, ServiceStartType,
+    ServiceState,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8,6 +9,7 @@ pub struct CatalogAction {
     pub id: ActionId,
     pub risk: Risk,
     pub operation: Operation,
+    pub preconditions: Vec<Precondition>,
     pub evidence: Evidence,
 }
 
@@ -46,6 +48,7 @@ impl Catalog {
                     delayed_start: false,
                 },
             },
+            preconditions: Vec::new(),
             evidence: Evidence {
                 source: "Microsoft Learn: Configure Windows diagnostic data in your organization".to_owned(),
                 url: "https://learn.microsoft.com/en-us/windows/privacy/configure-windows-diagnostic-data-in-your-organization"

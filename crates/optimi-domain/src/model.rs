@@ -132,6 +132,20 @@ pub struct AntiCheatState {
     pub installed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrinterPresence {
+    None,
+    Present,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Precondition {
+    NoPrinters,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Observation<T> {
@@ -182,6 +196,8 @@ pub enum DispositionReason {
     UnsupportedWindowsVersion,
     PlatformUnknown,
     RegistryKeyMissing,
+    PrintersPresent,
+    PrinterStateUnknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

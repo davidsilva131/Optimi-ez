@@ -5,8 +5,8 @@ use optimi_domain::command::{
 use optimi_domain::id::{ActionId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{
-    Gate, Observation, OperationSnapshot, ReadFailure, ServiceRunState, ServiceStartType,
-    ServiceState, VerifiedChange, WindowsProductType, WindowsVersion,
+    Gate, Observation, OperationSnapshot, PrinterPresence, ReadFailure, ServiceRunState,
+    ServiceStartType, ServiceState, VerifiedChange, WindowsProductType, WindowsVersion,
 };
 use serde_json::json;
 
@@ -170,6 +170,34 @@ fn a_gate_refusal_carries_the_gate() {
         })
         .expect("refusal serializes"),
         json!({ "reason": "gate_blocked", "gate": "anti_cheat" })
+    );
+}
+
+#[test]
+fn printer_presence_serializes_its_three_states() {
+    assert_eq!(
+        serde_json::to_value(PrinterPresence::None).expect("printer presence serializes"),
+        json!("none")
+    );
+    assert_eq!(
+        serde_json::to_value(PrinterPresence::Present).expect("printer presence serializes"),
+        json!("present")
+    );
+    assert_eq!(
+        serde_json::to_value(PrinterPresence::Unknown).expect("printer presence serializes"),
+        json!("unknown")
+    );
+}
+
+#[test]
+fn a_printer_refusal_names_the_observed_condition() {
+    assert_eq!(
+        serde_json::to_value(Refusal::PrintersPresent).expect("refusal serializes"),
+        json!({ "reason": "printers_present" })
+    );
+    assert_eq!(
+        serde_json::to_value(Refusal::PrinterStateUnknown).expect("refusal serializes"),
+        json!({ "reason": "printer_state_unknown" })
     );
 }
 
