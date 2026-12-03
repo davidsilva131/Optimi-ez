@@ -636,10 +636,11 @@ test("a build change shows the restore diff and waits for explicit confirmation"
     service: "DiagTrack",
     recorded_windows: { major: 10, minor: 0, build: 22631, product_type: "workstation" },
     current_windows: { major: 10, minor: 0, build: 26100, product_type: "workstation" },
-    snapshot: { run_state: "running", start_type: "automatic", delayed_start: false },
-    observed: {
-      state: "observed",
-      value: { run_state: "stopped", start_type: "disabled", delayed_start: false }
+    diff: {
+      existence: { status: "matches", snapshot: true, observed: true },
+      run_state: { status: "differs", snapshot: "running", observed: "stopped" },
+      start_type: { status: "differs", snapshot: "automatic", observed: "disabled" },
+      delayed_start: { status: "unavailable", snapshot: false, observed: null }
     }
   };
   const harness = await createHarness({
@@ -661,7 +662,14 @@ test("a build change shows the restore diff and waits for explicit confirmation"
   assert.equal(harness.elements.get("restore-anyway").disabled, false);
   assert.equal(
     harness.elements.get("build-change").textContent,
-    "Windows build changed from 22631 to 26100 after this change was recorded. Restoring DiagTrack would set Running / Automatic; it is now Stopped / Disabled. Nothing was restored without confirmation."
+    [
+      "Windows build changed from 22631 to 26100 after this change was recorded. Nothing was restored without confirmation.",
+      "Existence: present → present (matches)",
+      "Run state: Running → Stopped (differs)",
+      "Start type: Automatic → Disabled (differs)",
+      "Delayed start: immediate → not verifiable",
+      "Fields marked not verifiable could not be read, so they were not compared."
+    ].join("\n")
   );
   assert.equal(
     harness.elements.get("status").textContent,
@@ -702,10 +710,11 @@ test("a build change refusal explains the diff in both languages", async () => {
         service: "DiagTrack",
         recorded_windows: { major: 10, minor: 0, build: 22631, product_type: "workstation" },
         current_windows: { major: 10, minor: 0, build: 26100, product_type: "workstation" },
-        snapshot: { run_state: "running", start_type: "automatic", delayed_start: false },
-        observed: {
-          state: "observed",
-          value: { run_state: "stopped", start_type: "disabled", delayed_start: false }
+        diff: {
+          existence: { status: "unavailable", snapshot: true, observed: null },
+          run_state: { status: "unavailable", snapshot: "running", observed: null },
+          start_type: { status: "unavailable", snapshot: "automatic", observed: null },
+          delayed_start: { status: "unavailable", snapshot: false, observed: null }
         }
       }
     })
@@ -716,12 +725,28 @@ test("a build change refusal explains the diff in both languages", async () => {
   await settle();
   assert.equal(
     harness.elements.get("status").textContent,
-    "The write was refused: Windows build changed from 22631 to 26100 after this change was recorded. Restoring DiagTrack would set Running / Automatic; it is now Stopped / Disabled. Nothing was restored without confirmation."
+    "The write was refused: " +
+      [
+        "Windows build changed from 22631 to 26100 after this change was recorded. Nothing was restored without confirmation.",
+        "Existence: present → not verifiable",
+        "Run state: Running → not verifiable",
+        "Start type: Automatic → not verifiable",
+        "Delayed start: immediate → not verifiable",
+        "Fields marked not verifiable could not be read, so they were not compared."
+      ].join("\n")
   );
   harness.switchLanguage("es");
   assert.equal(
     harness.elements.get("status").textContent,
-    "La escritura fue rechazada: La compilación de Windows cambió de 22631 a 26100 después de registrar este cambio. Restaurar DiagTrack establecería En ejecución / Automático; ahora está en Detenido / Deshabilitado. No se restauró nada sin confirmación."
+    "La escritura fue rechazada: " +
+      [
+        "La compilación de Windows cambió de 22631 a 26100 después de registrar este cambio. No se restauró nada sin confirmación.",
+        "Existencia: presente → no verificable",
+        "Estado de ejecución: En ejecución → no verificable",
+        "Tipo de inicio: Automático → no verificable",
+        "Inicio retrasado: inmediato → no verificable",
+        "Los campos marcados como no verificables no se pudieron leer, así que no se compararon."
+      ].join("\n")
   );
 });
 

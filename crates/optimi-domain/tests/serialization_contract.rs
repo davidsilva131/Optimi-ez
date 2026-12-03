@@ -1,8 +1,11 @@
 use optimi_domain::catalog::Catalog;
-use optimi_domain::command::Refusal;
+use optimi_domain::command::{
+    Refusal, RestoreDiff, RestoreFieldDiff, RestoreFieldStatus, RestorePlan,
+};
 use optimi_domain::id::{ActionId, TransactionId};
 use optimi_domain::model::{
-    Gate, Observation, ReadFailure, ServiceStartType, ServiceState, VerifiedChange,
+    Gate, Observation, ReadFailure, ServiceRunState, ServiceStartType, ServiceState,
+    VerifiedChange, WindowsProductType, WindowsVersion,
 };
 use serde_json::json;
 
@@ -70,6 +73,86 @@ fn verified_change_serializes_the_read_back_state() {
                 "run_state": "stopped",
                 "start_type": "disabled",
                 "delayed_start": false
+            }
+        })
+    );
+}
+
+#[test]
+fn restore_plan_serializes_each_field_status_with_its_values() {
+    let plan = RestorePlan {
+        transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
+        service: "DiagTrack".to_owned(),
+        recorded_windows: WindowsVersion {
+            major: 10,
+            minor: 0,
+            build: 22631,
+            product_type: WindowsProductType::Workstation,
+        },
+        current_windows: WindowsVersion {
+            major: 10,
+            minor: 0,
+            build: 26100,
+            product_type: WindowsProductType::Workstation,
+        },
+        diff: RestoreDiff {
+            existence: RestoreFieldDiff {
+                status: RestoreFieldStatus::Matches,
+                snapshot: true,
+                observed: Some(true),
+            },
+            start_type: RestoreFieldDiff {
+                status: RestoreFieldStatus::Differs,
+                snapshot: ServiceStartType::Automatic,
+                observed: Some(ServiceStartType::Disabled),
+            },
+            run_state: RestoreFieldDiff {
+                status: RestoreFieldStatus::Differs,
+                snapshot: ServiceRunState::Running,
+                observed: Some(ServiceRunState::Stopped),
+            },
+            delayed_start: Some(RestoreFieldDiff {
+                status: RestoreFieldStatus::Unavailable,
+                snapshot: false,
+                observed: None,
+            }),
+        },
+    };
+
+    assert_eq!(
+        serde_json::to_value(&plan).expect("restore plan serializes"),
+        json!({
+            "transaction_id": "tx-1",
+            "service": "DiagTrack",
+            "recorded_windows": {
+                "major": 10,
+                "minor": 0,
+                "build": 22631,
+                "product_type": "workstation"
+            },
+            "current_windows": {
+                "major": 10,
+                "minor": 0,
+                "build": 26100,
+                "product_type": "workstation"
+            },
+            "diff": {
+                "existence": { "status": "matches", "snapshot": true, "observed": true },
+                "start_type": {
+                    "status": "differs",
+                    "snapshot": "automatic",
+                    "observed": "disabled"
+                },
+                "run_state": {
+                    "status": "differs",
+                    "snapshot": "running",
+                    "observed": "stopped"
+                },
+                "delayed_start": {
+                    "status": "unavailable",
+                    "snapshot": false,
+                    "observed": null
+                }
             }
         })
     );

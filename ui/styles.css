@@ -332,6 +332,9 @@
     --tw-tracking: 0.04em;
     letter-spacing: 0.04em;
   }
+  .whitespace-pre-line {
+    white-space: pre-line;
+  }
   .text-accent {
     color: var(--color-accent);
   }

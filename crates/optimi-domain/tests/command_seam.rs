@@ -8,7 +8,8 @@ use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::catalog::{Catalog, CatalogAction, Profile};
 use optimi_domain::command::{
     AbandonConsent, AbandonedTransaction, BuildChangeConfirmation, CommandFailure, CommandOutcome,
-    Consent, DomainService, RecoveryStatus, Refusal, RestorePlan, RestoreReport, WriteBlocker,
+    Consent, DomainService, RecoveryStatus, Refusal, RestoreDiff, RestoreFieldDiff,
+    RestoreFieldStatus, RestorePlan, RestoreReport, WriteBlocker,
 };
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{
@@ -143,6 +144,12 @@ impl FakeSystemAdapter {
         lock(&self.inner)
             .services
             .insert(name.to_owned(), Ok(state));
+    }
+
+    fn set_service_failure(&self, name: &str, failure: ReadFailure) {
+        lock(&self.inner)
+            .services
+            .insert(name.to_owned(), Err(failure));
     }
 
     fn set_version(&self, version: WindowsVersion) {
@@ -351,6 +358,26 @@ fn running_automatic() -> ServiceState {
 
 fn target_state() -> ServiceState {
     service_state(ServiceRunState::Stopped, ServiceStartType::Disabled)
+}
+
+fn compared_field<T: PartialEq>(snapshot: T, observed: T) -> RestoreFieldDiff<T> {
+    RestoreFieldDiff {
+        status: if snapshot == observed {
+            RestoreFieldStatus::Matches
+        } else {
+            RestoreFieldStatus::Differs
+        },
+        snapshot,
+        observed: Some(observed),
+    }
+}
+
+fn unverified_field<T>(snapshot: T) -> RestoreFieldDiff<T> {
+    RestoreFieldDiff {
+        status: RestoreFieldStatus::Unavailable,
+        snapshot,
+        observed: None,
+    }
 }
 
 fn profile() -> ProfileId {
@@ -1999,8 +2026,15 @@ fn undo_refuses_a_build_change_without_confirmation_and_writes_nothing() {
                     build: 26100,
                     product_type: WindowsProductType::Workstation,
                 },
-                snapshot: running_automatic(),
-                observed: Observation::observed(target_state()),
+                diff: RestoreDiff {
+                    existence: compared_field(true, true),
+                    start_type: compared_field(
+                        ServiceStartType::Automatic,
+                        ServiceStartType::Disabled,
+                    ),
+                    run_state: compared_field(ServiceRunState::Running, ServiceRunState::Stopped),
+                    delayed_start: Some(unverified_field(false)),
+                },
             },
         })
     );
@@ -2012,6 +2046,116 @@ fn undo_refuses_a_build_change_without_confirmation_and_writes_nothing() {
         target_state()
     );
     assert_eq!(journal.snapshot()[0].state, TransactionState::Verified);
+}
+
+#[test]
+fn restore_plan_reports_each_field_diff_when_the_build_changed() {
+    let adapter = ready_adapter();
+    let (domain, _journal) = recording_domain(adapter.clone());
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    adapter.set_version(WindowsVersion {
+        major: 10,
+        minor: 0,
+        build: 26100,
+        product_type: WindowsProductType::Workstation,
+    });
+
+    let outcome = domain.undo(&change.transaction_id);
+
+    let CommandOutcome::Refused(Refusal::WindowsBuildChanged { plan }) = outcome else {
+        panic!("expected the build change refusal, got {outcome:?}");
+    };
+    assert_eq!(plan.diff.existence, compared_field(true, true));
+    assert_eq!(
+        plan.diff.run_state,
+        compared_field(ServiceRunState::Running, ServiceRunState::Stopped)
+    );
+    assert_eq!(
+        plan.diff.start_type,
+        compared_field(ServiceStartType::Automatic, ServiceStartType::Disabled)
+    );
+    assert_eq!(plan.diff.delayed_start, Some(unverified_field(false)));
+    assert_eq!(adapter.write_count(), 1);
+}
+
+#[test]
+fn restore_plan_marks_every_field_unavailable_when_the_reread_fails() {
+    let adapter = ready_adapter();
+    let (domain, journal) = recording_domain(adapter.clone());
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    adapter.set_version(WindowsVersion {
+        major: 10,
+        minor: 0,
+        build: 26100,
+        product_type: WindowsProductType::Workstation,
+    });
+    adapter.set_service_failure("DiagTrack", ReadFailure::AccessDenied);
+    let writes_before = adapter.write_count();
+
+    let outcome = domain.undo(&change.transaction_id);
+
+    let CommandOutcome::Refused(Refusal::WindowsBuildChanged { plan }) = outcome else {
+        panic!("expected the build change refusal, got {outcome:?}");
+    };
+    assert_eq!(plan.diff.existence, unverified_field(true));
+    assert_eq!(
+        plan.diff.run_state,
+        unverified_field(ServiceRunState::Running)
+    );
+    assert_eq!(
+        plan.diff.start_type,
+        unverified_field(ServiceStartType::Automatic)
+    );
+    assert_eq!(plan.diff.delayed_start, Some(unverified_field(false)));
+    assert_eq!(adapter.write_count(), writes_before);
+    assert_eq!(
+        domain.restore_after_build_change(&BuildChangeConfirmation {
+            transaction_id: change.transaction_id.clone(),
+            confirmed_build: 26100,
+        }),
+        CommandOutcome::Refused(Refusal::RestoreStateUnavailable {
+            transaction_id: change.transaction_id.to_string(),
+        })
+    );
+    assert_eq!(adapter.write_count(), writes_before);
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Verified);
+}
+
+#[test]
+fn restore_after_build_change_requires_consent_bound_to_the_current_build() {
+    let adapter = ready_adapter();
+    let (domain, journal) = recording_domain(adapter.clone());
+    let preview = completed_preview(domain.preview(&profile()));
+    let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
+    adapter.set_version(WindowsVersion {
+        major: 10,
+        minor: 0,
+        build: 26100,
+        product_type: WindowsProductType::Workstation,
+    });
+
+    let stale = domain.restore_after_build_change(&BuildChangeConfirmation {
+        transaction_id: change.transaction_id.clone(),
+        confirmed_build: 22631,
+    });
+
+    let CommandOutcome::Refused(Refusal::WindowsBuildChanged { plan }) = stale else {
+        panic!("expected the build change refusal, got {stale:?}");
+    };
+    assert_eq!(plan.current_windows.build, 26100);
+    assert_eq!(adapter.write_count(), 1);
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Verified);
+
+    let restored = completed_change(domain.restore_after_build_change(&BuildChangeConfirmation {
+        transaction_id: change.transaction_id.clone(),
+        confirmed_build: 26100,
+    }));
+
+    assert_eq!(restored.verified_state, running_automatic());
+    assert_eq!(adapter.write_count(), 2);
+    assert_eq!(journal.snapshot()[0].state, TransactionState::Restored);
 }
 
 #[test]
