@@ -1,7 +1,7 @@
 (() => {
   const dictionaries = window.optimiI18n;
   const invoke = window.__TAURI__ && window.__TAURI__.core ? window.__TAURI__.core.invoke : null;
-  const profileIds = ["competitive", "story", "valorant", "cs2", "lol"];
+  const defaultProfileId = "competitive";
 
   const dispositionClasses = {
     applicable: "disposition-applicable",
@@ -18,8 +18,11 @@
 
   const state = {
     language: "en",
-    profileId: "competitive",
+    profileId: defaultProfileId,
     overview: null,
+    customProfiles: [],
+    customActionCheckboxes: [],
+    customStatus: null,
     preview: null,
     recovery: null,
     lastChange: null,
@@ -43,6 +46,14 @@
     profileEvidence: document.getElementById("profile-evidence"),
     actionList: document.getElementById("action-list"),
     guideList: document.getElementById("guide-list"),
+    customProfileName: document.getElementById("custom-profile-name"),
+    customProfileId: document.getElementById("custom-profile-id"),
+    customProfileActions: document.getElementById("custom-profile-actions"),
+    customProfileSave: document.getElementById("custom-profile-save"),
+    customProfileStatus: document.getElementById("custom-profile-status"),
+    customProfileList: document.getElementById("custom-profile-list"),
+    customProfileExport: document.getElementById("custom-profile-export"),
+    customProfileDownload: document.getElementById("custom-profile-download"),
     refresh: document.getElementById("refresh"),
     apply: document.getElementById("apply"),
     changeSummary: document.getElementById("change-summary"),
@@ -62,6 +73,35 @@
     return template.replace(/\{(\w+)\}/g, (_, name) =>
       params[name] === undefined ? "" : String(params[name])
     );
+  }
+
+  function dictionary() {
+    return dictionaries[state.language] || dictionaries.en;
+  }
+
+  function profileName(profileId) {
+    return dictionary()["profile." + profileId] || profileId;
+  }
+
+  function actionName(actionId) {
+    return dictionary()["action." + actionId] || actionId;
+  }
+
+  function slugify(value) {
+    return value
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64)
+      .replace(/-+$/g, "");
+  }
+
+  function customProfileRefusalText(refusal) {
+    if (!refusal) {
+      return t("value.unavailable");
+    }
+    const key = "customProfile.refusal." + refusal.reason;
+    return dictionary()[key] ? t(key) : t("customProfile.refused", { detail: refusal.detail });
   }
 
   function rememberBuildChange(refusal) {
@@ -263,6 +303,12 @@
     }
     if (refusal.reason === "unknown_profile") {
       return t("status.unknownProfile", { profileId: refusal.profile_id });
+    }
+    if (refusal.reason === "unknown_profile_action") {
+      return t("status.unknownProfileAction", {
+        profileId: refusal.profile_id,
+        actionId: refusal.action_id
+      });
     }
     if (refusal.reason === "invalid_preview_id") {
       return t("status.invalidPreview", { value: refusal.value });
@@ -576,19 +622,111 @@
     renderCatalog();
   }
 
+  function selectorProfiles() {
+    const builtIn = ((state.overview && state.overview.profiles) || []).map((profile) => ({
+      id: profile.id,
+      name: profileName(profile.id)
+    }));
+    const custom = (state.customProfiles || []).map((profile) => ({
+      id: profile.id,
+      name: profile.name
+    }));
+    return builtIn.concat(custom);
+  }
+
   function renderProfileSelector() {
     elements.profileSelector.replaceChildren(
-      ...profileIds.map((profileId) => {
+      ...selectorProfiles().map((profile) => {
         const button = document.createElement("button");
         button.type = "button";
         button.className = "profile-button";
-        button.textContent = t("profile." + profileId);
-        button.setAttribute("aria-pressed", profileId === state.profileId ? "true" : "false");
-        if (profileId === state.profileId) {
+        button.textContent = profile.name;
+        button.setAttribute("aria-pressed", profile.id === state.profileId ? "true" : "false");
+        if (profile.id === state.profileId) {
           button.classList.add("active");
         }
-        button.addEventListener("click", () => selectProfile(profileId));
+        button.addEventListener("click", () => selectProfile(profile.id));
         return button;
+      })
+    );
+  }
+
+  function selectedActionIds() {
+    return state.customActionCheckboxes
+      .filter((entry) => entry.input.checked)
+      .map((entry) => entry.actionId);
+  }
+
+  function renderCustomProfileActions() {
+    if (!elements.customProfileActions) {
+      return;
+    }
+    const checked = new Set(selectedActionIds());
+    const actions = (state.overview && state.overview.actions) || [];
+    state.customActionCheckboxes = [];
+    const labels = actions.map((action) => {
+      const label = document.createElement("label");
+      label.className = "checkbox";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.value = action.id;
+      input.checked = checked.has(action.id);
+      const text = document.createElement("span");
+      text.textContent = actionName(action.id);
+      label.append(input, text);
+      state.customActionCheckboxes.push({ actionId: action.id, input });
+      return label;
+    });
+    elements.customProfileActions.replaceChildren(...labels);
+  }
+
+  function renderCustomProfileList() {
+    if (!elements.customProfileList) {
+      return;
+    }
+    const profiles = state.customProfiles || [];
+    if (profiles.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "text-detail text-muted";
+      empty.textContent = t("customProfile.empty");
+      elements.customProfileList.replaceChildren(empty);
+      return;
+    }
+    elements.customProfileList.replaceChildren(
+      ...profiles.map((profile) => {
+        const card = document.createElement("article");
+        card.className = "card custom-profile-card";
+
+        const head = document.createElement("header");
+        const titleGroup = document.createElement("div");
+        const eyebrow = document.createElement("span");
+        eyebrow.className = "eyebrow";
+        eyebrow.textContent = profile.id;
+        const title = document.createElement("h3");
+        title.textContent = profile.name;
+        titleGroup.append(eyebrow, title);
+        head.append(titleGroup);
+
+        const actions = document.createElement("p");
+        actions.className = "text-detail text-muted";
+        actions.textContent = (profile.action_ids || []).map(actionName).join(", ");
+
+        const controls = document.createElement("div");
+        controls.className = "custom-profile-actions";
+        const select = document.createElement("button");
+        select.type = "button";
+        select.className = "button";
+        select.textContent = t("customProfile.select");
+        select.addEventListener("click", () => selectProfile(profile.id));
+        const exportButton = document.createElement("button");
+        exportButton.type = "button";
+        exportButton.className = "button";
+        exportButton.textContent = t("customProfile.export");
+        exportButton.addEventListener("click", () => exportCustomProfile(profile.id));
+        controls.append(select, exportButton);
+
+        card.append(head, actions, controls);
+        return card;
       })
     );
   }
@@ -737,6 +875,9 @@
     });
     applyStaticText();
     renderProfileSelector();
+    renderCustomProfileActions();
+    renderCustomProfileList();
+    renderCustomProfileStatus();
     renderPreview();
     renderChange();
     renderRecovery();
@@ -799,6 +940,136 @@
       state.overview = null;
     }
     renderCatalog();
+    renderCustomProfileActions();
+    renderProfileSelector();
+  }
+
+  async function loadCustomProfiles() {
+    if (!invoke) {
+      return;
+    }
+    try {
+      const profiles = await invoke("list_custom_profiles");
+      state.customProfiles = Array.isArray(profiles) ? profiles : [];
+    } catch (error) {
+      state.customProfiles = [];
+    }
+    renderProfileSelector();
+    renderCustomProfileList();
+  }
+
+  function setCustomProfileStatus(key, params = {}) {
+    state.customStatus = { key, params };
+    renderCustomProfileStatus();
+  }
+
+  function showCustomProfileRefusal(refusal) {
+    state.customStatus = { refusal };
+    renderCustomProfileStatus();
+  }
+
+  function showCustomProfileError(detail) {
+    state.customStatus = { message: t("status.error", { detail }) };
+    renderCustomProfileStatus();
+  }
+
+  function renderCustomProfileStatus() {
+    if (!elements.customProfileStatus) {
+      return;
+    }
+    const status = state.customStatus;
+    if (!status) {
+      elements.customProfileStatus.textContent = "";
+      return;
+    }
+    if (status.refusal) {
+      elements.customProfileStatus.textContent = customProfileRefusalText(status.refusal);
+      return;
+    }
+    if (status.key) {
+      elements.customProfileStatus.textContent = t(status.key, status.params);
+      return;
+    }
+    elements.customProfileStatus.textContent = status.message || "";
+  }
+
+  function mergeCustomProfile(profile) {
+    const others = state.customProfiles.filter((entry) => entry.id !== profile.id);
+    state.customProfiles = others
+      .concat([profile])
+      .sort((left, right) => left.id.localeCompare(right.id));
+  }
+
+  async function saveCustomProfile() {
+    if (!invoke) {
+      return;
+    }
+    const name = elements.customProfileName.value.trim();
+    const typedId = elements.customProfileId.value.trim();
+    const id = typedId || slugify(name);
+    const actionIds = selectedActionIds();
+    elements.customProfileSave.disabled = true;
+    try {
+      const outcome = await invoke("save_custom_profile", { id, name, actionIds });
+      if (outcome.outcome === "saved") {
+        mergeCustomProfile(outcome.payload);
+        state.profileId = outcome.payload.id;
+        state.preview = null;
+        renderCustomProfileList();
+        renderProfileSelector();
+        elements.customProfileId.value = outcome.payload.id;
+        setCustomProfileStatus("customProfile.saved", {
+          name: outcome.payload.name,
+          id: outcome.payload.id
+        });
+        renderPreview();
+        await loadPreview({ quiet: true });
+      } else {
+        showCustomProfileRefusal(outcome.payload);
+      }
+    } catch (error) {
+      showCustomProfileError(String(error));
+    } finally {
+      elements.customProfileSave.disabled = false;
+    }
+  }
+
+  async function exportCustomProfile(id) {
+    if (!invoke) {
+      return;
+    }
+    try {
+      const outcome = await invoke("export_custom_profile", { id });
+      if (outcome.outcome === "exported") {
+        elements.customProfileExport.value = outcome.payload.toml;
+        elements.customProfileDownload.disabled = false;
+        setCustomProfileStatus("customProfile.exported", { id: outcome.payload.id });
+      } else {
+        elements.customProfileExport.value = "";
+        elements.customProfileDownload.disabled = true;
+        showCustomProfileRefusal(outcome.payload);
+      }
+    } catch (error) {
+      showCustomProfileError(String(error));
+    }
+  }
+
+  function downloadCustomProfile() {
+    const toml = elements.customProfileExport.value;
+    if (
+      !toml ||
+      typeof Blob !== "function" ||
+      typeof URL === "undefined" ||
+      typeof URL.createObjectURL !== "function"
+    ) {
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([toml], { type: "application/toml" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = (elements.customProfileId.value.trim() || "custom-profile") + ".toml";
+    anchor.click();
+    URL.revokeObjectURL(url);
   }
 
   async function loadRecovery() {
@@ -1113,12 +1384,15 @@
   elements.undo.addEventListener("click", undoChange);
   elements.restoreAnyway.addEventListener("click", restoreAnyway);
   elements.clearHistory.addEventListener("click", clearHistory);
+  elements.customProfileSave.addEventListener("click", saveCustomProfile);
+  elements.customProfileDownload.addEventListener("click", downloadCustomProfile);
   document.querySelectorAll("[data-lang]").forEach((button) => {
     button.addEventListener("click", () => setLanguage(button.dataset.lang));
   });
 
   setLanguage("en");
   loadCatalog();
+  loadCustomProfiles();
   loadPreview();
   loadRecovery();
 })();

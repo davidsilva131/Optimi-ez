@@ -3,7 +3,7 @@ use optimi_domain::command::{
     AbandonedTransaction, CommandFailure, CommandOutcome, Consent, DomainService, RecoveryStatus,
     Refusal, RestoreReport,
 };
-use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, JournalStore};
 use optimi_domain::model::{Preview, VerifiedChange};
 use optimi_ipc::client::{WorkerClient, WorkerError, WorkerTransport};
@@ -109,7 +109,18 @@ impl<A: SystemAdapter, J: JournalStore, W: WorkerGateway> Session<A, J, W> {
     }
 
     pub fn preview(&mut self, profile_id: &ProfileId) -> CommandOutcome<Preview> {
-        let outcome = self.reads.preview(profile_id);
+        self.remember_preview(self.reads.preview(profile_id))
+    }
+
+    pub fn preview_actions(
+        &mut self,
+        profile_id: &ProfileId,
+        action_ids: &[ActionId],
+    ) -> CommandOutcome<Preview> {
+        self.remember_preview(self.reads.preview_action_ids(profile_id, action_ids))
+    }
+
+    fn remember_preview(&mut self, outcome: CommandOutcome<Preview>) -> CommandOutcome<Preview> {
         if let CommandOutcome::Completed(preview) = &outcome {
             self.last_preview = Some(preview.clone());
         }

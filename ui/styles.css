@@ -6,8 +6,10 @@
     --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     --font-mono: monospace;
     --spacing: 0.25rem;
+    --font-weight-normal: 400;
     --font-weight-semibold: 600;
     --font-weight-bold: 700;
+    --tracking-normal: 0em;
     --default-font-family: var(--font-sans);
     --default-mono-font-family: var(--font-mono);
     --color-bg: #0e1116;
@@ -203,6 +205,9 @@
   .mt-1 {
     margin-top: var(--spacing);
   }
+  .mt-2 {
+    margin-top: calc(var(--spacing) * 2);
+  }
   .mt-4 {
     margin-top: calc(var(--spacing) * 4);
   }
@@ -227,11 +232,17 @@
   .min-h-\[22px\] {
     min-height: 22px;
   }
+  .w-fit {
+    width: fit-content;
+  }
   .max-w-\[52ch\] {
     max-width: 52ch;
   }
   .cursor-pointer {
     cursor: pointer;
+  }
+  .flex-wrap {
+    flex-wrap: wrap;
   }
   .items-center {
     align-items: center;
@@ -241,6 +252,9 @@
   }
   .justify-between {
     justify-content: space-between;
+  }
+  .gap-2 {
+    gap: calc(var(--spacing) * 2);
   }
   .gap-2\.5 {
     gap: calc(var(--spacing) * 2.5);
@@ -267,6 +281,10 @@
     border-style: var(--tw-border-style);
     border-width: 1px;
   }
+  .border-0 {
+    border-style: var(--tw-border-style);
+    border-width: 0px;
+  }
   .border-accent-border {
     border-color: var(--color-accent-border);
   }
@@ -281,6 +299,9 @@
   }
   .bg-primary-surface {
     background-color: var(--color-primary-surface);
+  }
+  .p-0 {
+    padding: 0px;
   }
   .px-3 {
     padding-inline: calc(var(--spacing) * 3);
@@ -341,6 +362,10 @@
     --tw-tracking: 0.04em;
     letter-spacing: 0.04em;
   }
+  .tracking-\[0\.05em\] {
+    --tw-tracking: 0.05em;
+    letter-spacing: 0.05em;
+  }
   .whitespace-pre-line {
     white-space: pre-line;
   }
@@ -349,6 +374,9 @@
   }
   .text-muted {
     color: var(--color-muted);
+  }
+  .lowercase {
+    text-transform: lowercase;
   }
   .uppercase {
     text-transform: uppercase;
@@ -552,6 +580,81 @@
   }
   .profile-card {
     margin-bottom: 14px;
+  }
+  .custom-profile-form {
+    display: grid;
+    gap: calc(var(--spacing) * 3);
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+  .field {
+    display: grid;
+    gap: var(--spacing);
+    font-size: var(--text-label);
+    line-height: var(--tw-leading, var(--text-label--line-height));
+    --tw-font-weight: var(--font-weight-semibold);
+    font-weight: var(--font-weight-semibold);
+    --tw-tracking: 0.05em;
+    letter-spacing: 0.05em;
+    color: var(--color-muted);
+    text-transform: uppercase;
+  }
+  .input {
+    border-radius: var(--radius-control);
+    border-style: var(--tw-border-style);
+    border-width: 1px;
+    border-color: var(--color-border);
+    background-color: var(--color-panel-strong);
+    padding-inline: calc(var(--spacing) * 3);
+    padding-block: calc(var(--spacing) * 2);
+    font-size: var(--text-body);
+    line-height: var(--tw-leading, var(--text-body--line-height));
+    --tw-font-weight: var(--font-weight-normal);
+    font-weight: var(--font-weight-normal);
+    --tw-tracking: var(--tracking-normal);
+    letter-spacing: var(--tracking-normal);
+    color: var(--color-text);
+  }
+  .checkbox-list {
+    margin-top: calc(var(--spacing) * 2);
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: calc(var(--spacing) * 5);
+    row-gap: calc(var(--spacing) * 2);
+  }
+  .checkbox {
+    display: inline-flex;
+    cursor: pointer;
+    align-items: center;
+    gap: calc(var(--spacing) * 2);
+    font-size: var(--text-body);
+    line-height: var(--tw-leading, var(--text-body--line-height));
+    color: var(--color-muted);
+  }
+  .checkbox input {
+    accent-color: var(--color-accent-strong);
+  }
+  .export-output {
+    width: 100%;
+    border-radius: var(--radius-control);
+    border-style: var(--tw-border-style);
+    border-width: 1px;
+    border-color: var(--color-border);
+    background-color: var(--color-panel-strong);
+    padding: calc(var(--spacing) * 3);
+    font-family: var(--font-mono);
+    font-size: var(--text-detail);
+    line-height: var(--tw-leading, var(--text-detail--line-height));
+    color: var(--color-claim);
+    resize: vertical;
+  }
+  .custom-profile-card {
+    display: grid;
+    gap: calc(var(--spacing) * 2);
+  }
+  .custom-profile-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: calc(var(--spacing) * 2);
   }
   .guide-card {
     border-color: var(--color-info-border);

@@ -587,6 +587,7 @@ fn the_catalog_overview_carries_profile_evidence_and_the_windows_search_guide() 
 
     assert_eq!(overview.catalog_version, "0.1");
     assert_eq!(overview.profiles.len(), 5);
+    assert_eq!(overview.actions.len(), 3);
     let competitive = overview
         .profiles
         .iter()
@@ -608,6 +609,39 @@ fn the_preview_carries_operations_but_not_guides() {
     assert!(value.get("guides").is_none());
     assert!(value.get("profile_evidence").is_none());
     assert!(value["actions"].is_array());
+}
+
+#[test]
+fn a_custom_profile_preview_uses_only_catalog_operations() {
+    let domain = DomainService::new(CatalogAdapter::new(), MemoryJournal::new());
+    let catalog = Catalog::embedded();
+    let selection = vec![
+        ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+        ActionId::parse("game-dvr-background-recording").expect("action id is valid"),
+    ];
+
+    let preview =
+        completed_preview(domain.preview_action_ids(&profile("custom-profile"), &selection));
+
+    assert_eq!(preview.profile_id.as_str(), "custom-profile");
+    assert_eq!(preview.actions.len(), selection.len());
+    for action in &preview.actions {
+        let catalog_action = catalog
+            .action(&action.action_id)
+            .expect("the preview only carries catalog actions");
+        assert_eq!(action.risk, catalog_action.risk);
+        assert_eq!(action.evidence, catalog_action.evidence);
+        assert_eq!(action.operation, catalog_action.operation);
+    }
+
+    let unlisted = vec![ActionId::parse("unlisted-action").expect("action id is valid")];
+    assert_eq!(
+        domain.preview_action_ids(&profile("custom-profile"), &unlisted),
+        CommandOutcome::Refused(Refusal::UnknownProfileAction {
+            profile_id: "custom-profile".to_owned(),
+            action_id: "unlisted-action".to_owned(),
+        })
+    );
 }
 
 #[test]

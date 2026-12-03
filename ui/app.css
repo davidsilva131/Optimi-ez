@@ -196,6 +196,44 @@
     @apply mb-[14px];
   }
 
+  .custom-profile-form {
+    @apply grid gap-3;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+
+  .field {
+    @apply grid gap-1 text-label font-semibold uppercase tracking-[0.05em] text-muted;
+  }
+
+  .input {
+    @apply rounded-control border border-border bg-panel-strong px-3 py-2 text-body font-normal tracking-normal text-text;
+  }
+
+  .checkbox-list {
+    @apply mt-2 flex flex-wrap gap-x-5 gap-y-2;
+  }
+
+  .checkbox {
+    @apply inline-flex cursor-pointer items-center gap-2 text-body text-muted;
+  }
+
+  .checkbox input {
+    accent-color: var(--color-accent-strong);
+  }
+
+  .export-output {
+    @apply w-full rounded-control border border-border bg-panel-strong p-3 font-mono text-detail text-claim;
+    resize: vertical;
+  }
+
+  .custom-profile-card {
+    @apply grid gap-2;
+  }
+
+  .custom-profile-actions {
+    @apply flex flex-wrap gap-2;
+  }
+
   .guide-card {
     @apply border-info-border bg-info-surface;
   }

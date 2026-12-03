@@ -28,6 +28,10 @@ pub enum Refusal {
     UnknownProfile {
         profile_id: String,
     },
+    UnknownProfileAction {
+        profile_id: String,
+        action_id: String,
+    },
     InvalidPreviewId {
         value: String,
     },
@@ -359,21 +363,33 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 profile_id: profile_id.to_string(),
             });
         };
+        let action_ids = profile.action_ids.clone();
+        self.preview_action_ids(profile_id, &action_ids)
+    }
+
+    pub fn preview_action_ids(
+        &self,
+        profile_id: &ProfileId,
+        action_ids: &[ActionId],
+    ) -> CommandOutcome<Preview> {
+        let mut selected = Vec::with_capacity(action_ids.len());
+        for action_id in action_ids {
+            let Some(action) = self.catalog.action(action_id) else {
+                return CommandOutcome::Refused(Refusal::UnknownProfileAction {
+                    profile_id: profile_id.to_string(),
+                    action_id: action_id.to_string(),
+                });
+            };
+            selected.push(action);
+        }
         let windows_version = match self.adapter.windows_version() {
             Ok(version) => Observation::observed(version),
             Err(failure) => Observation::unavailable(failure),
         };
         let platform = platform_for(&windows_version);
-        let actions = profile
-            .action_ids
-            .iter()
-            .map(|action_id| {
-                let action = self
-                    .catalog
-                    .action(action_id)
-                    .expect("catalog profile references an embedded action");
-                self.action_preview(action, platform)
-            })
+        let actions = selected
+            .into_iter()
+            .map(|action| self.action_preview(action, platform))
             .collect();
         let preview = Preview {
             id: self.next_preview_id(),
