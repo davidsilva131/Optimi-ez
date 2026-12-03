@@ -1,7 +1,7 @@
 (() => {
   const dictionaries = window.optimiI18n;
   const invoke = window.__TAURI__ && window.__TAURI__.core ? window.__TAURI__.core.invoke : null;
-  const profileId = "competitive";
+  const profileIds = ["competitive", "story", "valorant", "cs2", "lol"];
 
   const dispositionClasses = {
     applicable: "disposition-applicable",
@@ -18,6 +18,8 @@
 
   const state = {
     language: "en",
+    profileId: "competitive",
+    overview: null,
     preview: null,
     recovery: null,
     lastChange: null,
@@ -37,7 +39,10 @@
     catalogVersion: document.getElementById("catalog-version"),
     platformBadge: document.getElementById("platform-badge"),
     status: document.getElementById("status"),
+    profileSelector: document.getElementById("profile-selector"),
+    profileEvidence: document.getElementById("profile-evidence"),
     actionList: document.getElementById("action-list"),
+    guideList: document.getElementById("guide-list"),
     refresh: document.getElementById("refresh"),
     apply: document.getElementById("apply"),
     changeSummary: document.getElementById("change-summary"),
@@ -360,6 +365,91 @@
     list.append(row);
   }
 
+  function registryValueText(value) {
+    if (!value || !Array.isArray(value.bytes)) {
+      return t("value.unavailable");
+    }
+    if (value.value_type === "dword" && value.bytes.length === 4) {
+      const bytes = Uint8Array.from(value.bytes);
+      return "DWORD " + new DataView(bytes.buffer).getUint32(0, true);
+    }
+    return value.value_type + " " + value.bytes.join(" ");
+  }
+
+  function registrySnapshotText(snapshot) {
+    if (!snapshot || snapshot.state === "absent") {
+      return t("registry.absent");
+    }
+    if (snapshot.state === "present") {
+      return registryValueText(snapshot.value);
+    }
+    return t("value.unavailable");
+  }
+
+  function operationSnapshotText(snapshot) {
+    if (!snapshot) {
+      return t("value.unavailable");
+    }
+    if (snapshot.kind === "service") {
+      return serviceText(snapshot.state);
+    }
+    if (snapshot.kind === "registry") {
+      return registrySnapshotText(snapshot.snapshot);
+    }
+    return t("value.unavailable");
+  }
+
+  function operationTargetText(operation) {
+    if (!operation) {
+      return t("value.unavailable");
+    }
+    if (operation.kind === "service") {
+      return serviceText(operation.target);
+    }
+    if (operation.kind === "registry") {
+      return registryValueText(operation.target);
+    }
+    return t("value.unavailable");
+  }
+
+  function operationTitle(operation) {
+    if (!operation) {
+      return t("value.unavailable");
+    }
+    if (operation.kind === "service") {
+      return operation.service;
+    }
+    if (operation.kind === "registry") {
+      return operation.setting;
+    }
+    return t("value.unavailable");
+  }
+
+  function evidenceBlock(evidence, titleKey) {
+    const block = document.createElement("div");
+    block.className = "evidence";
+    const title = document.createElement("p");
+    title.className = "evidence-title";
+    title.textContent = t(titleKey);
+    const source = document.createElement("p");
+    source.className = "evidence-source";
+    source.textContent = evidence.source;
+    const url = document.createElement("code");
+    url.className = "evidence-url";
+    url.textContent = evidence.url;
+    const meta = document.createElement("p");
+    meta.className = "evidence-meta";
+    meta.textContent = t("action.evidenceLine", {
+      date: evidence.date,
+      measurement: t("measurement." + evidence.measurement)
+    });
+    const claim = document.createElement("p");
+    claim.className = "evidence-claim";
+    claim.textContent = evidence.claim;
+    block.append(title, source, url, meta, claim);
+    return block;
+  }
+
   function renderAction(action) {
     const card = document.createElement("article");
     card.className = "card";
@@ -370,7 +460,7 @@
     eyebrow.className = "eyebrow";
     eyebrow.textContent = action.action_id;
     const title = document.createElement("h3");
-    title.textContent = action.service;
+    title.textContent = operationTitle(action.operation);
     titleGroup.append(eyebrow, title);
     const badge = document.createElement("span");
     badge.className = "badge " + dispositionClasses[action.disposition];
@@ -379,38 +469,85 @@
 
     const facts = document.createElement("dl");
     facts.className = "fact-grid compact";
-    appendFact(facts, t("action.observed"), observationText(action.observed, serviceText));
-    appendFact(facts, t("action.target"), serviceText(action.target));
+    appendFact(facts, t("action.observed"), observationText(action.observed, operationSnapshotText));
+    appendFact(facts, t("action.target"), operationTargetText(action.operation));
+    if (action.operation && action.operation.kind === "registry") {
+      appendFact(facts, t("action.setting"), action.operation.setting);
+    }
     appendFact(facts, t("action.risk"), t("risk." + action.risk));
 
     const reason = document.createElement("p");
     reason.className = "reason";
     reason.textContent = t("reason." + action.reason);
 
-    const evidence = document.createElement("div");
-    evidence.className = "evidence";
-    const evidenceTitle = document.createElement("p");
-    evidenceTitle.className = "evidence-title";
-    evidenceTitle.textContent = t("action.evidence");
-    const source = document.createElement("p");
-    source.className = "evidence-source";
-    source.textContent = action.evidence.source;
-    const url = document.createElement("code");
-    url.className = "evidence-url";
-    url.textContent = action.evidence.url;
-    const meta = document.createElement("p");
-    meta.className = "evidence-meta";
-    meta.textContent = t("action.evidenceLine", {
-      date: action.evidence.date,
-      measurement: t("measurement." + action.evidence.measurement)
-    });
-    const claim = document.createElement("p");
-    claim.className = "evidence-claim";
-    claim.textContent = t(action.evidence.claim_key);
-    evidence.append(evidenceTitle, source, url, meta, claim);
+    const evidence = evidenceBlock(action.evidence, "action.evidence");
 
     card.append(head, facts, reason, evidence);
     return card;
+  }
+
+  function renderGuide(guide) {
+    const card = document.createElement("article");
+    card.className = "card guide-card";
+
+    const head = document.createElement("header");
+    const titleGroup = document.createElement("div");
+    const eyebrow = document.createElement("span");
+    eyebrow.className = "eyebrow";
+    eyebrow.textContent = t("guide.eyebrow");
+    const title = document.createElement("h3");
+    title.textContent = guide.title;
+    titleGroup.append(eyebrow, title);
+    const badge = document.createElement("span");
+    badge.className = "badge guide-badge";
+    badge.textContent = t("guide.noWrite");
+    head.append(titleGroup, badge);
+
+    const summary = document.createElement("p");
+    summary.className = "guide-summary";
+    summary.textContent = guide.summary;
+
+    const settings = document.createElement("p");
+    settings.className = "guide-settings";
+    settings.textContent = t("guide.settingsUri", { uri: guide.settings_uri });
+
+    const link = document.createElement("a");
+    link.className = "button guide-link";
+    link.href = guide.settings_uri;
+    link.textContent = t("guide.open");
+
+    card.append(head, summary, settings, link, evidenceBlock(guide.evidence, "action.evidence"));
+    return card;
+  }
+
+  function renderProfileEvidence(profile) {
+    if (!profile || !profile.evidence) {
+      return null;
+    }
+    const card = document.createElement("article");
+    card.className = "card profile-card";
+    const eyebrow = document.createElement("span");
+    eyebrow.className = "eyebrow";
+    eyebrow.textContent =
+      t("profile." + profile.id) + " · " + t("profile.kind." + profile.kind);
+    card.append(eyebrow, evidenceBlock(profile.evidence, "profile.evidence"));
+    return card;
+  }
+
+  function renderCatalog() {
+    elements.profileEvidence.replaceChildren();
+    elements.guideList.replaceChildren();
+    const overview = state.overview;
+    if (!overview) {
+      return;
+    }
+    const profileId = state.preview ? state.preview.profile_id : state.profileId;
+    const profile = (overview.profiles || []).find((entry) => entry.id === profileId);
+    const profileCard = renderProfileEvidence(profile);
+    if (profileCard) {
+      elements.profileEvidence.append(profileCard);
+    }
+    (overview.guides || []).forEach((guide) => elements.guideList.append(renderGuide(guide)));
   }
 
   function renderPreview() {
@@ -425,6 +562,7 @@
     elements.catalogVersion.textContent = "";
 
     if (!preview) {
+      renderCatalog();
       return;
     }
 
@@ -435,6 +573,35 @@
     elements.platformBadge.textContent = t("platform." + preview.platform);
     elements.platformBadge.classList.add(platformClasses[preview.platform]);
     preview.actions.forEach((action) => elements.actionList.append(renderAction(action)));
+    renderCatalog();
+  }
+
+  function renderProfileSelector() {
+    elements.profileSelector.replaceChildren(
+      ...profileIds.map((profileId) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "profile-button";
+        button.textContent = t("profile." + profileId);
+        button.setAttribute("aria-pressed", profileId === state.profileId ? "true" : "false");
+        if (profileId === state.profileId) {
+          button.classList.add("active");
+        }
+        button.addEventListener("click", () => selectProfile(profileId));
+        return button;
+      })
+    );
+  }
+
+  function selectProfile(profileId) {
+    if (busy() || profileId === state.profileId) {
+      return;
+    }
+    state.profileId = profileId;
+    state.preview = null;
+    renderProfileSelector();
+    renderPreview();
+    loadPreview();
   }
 
   function renderChange() {
@@ -569,6 +736,7 @@
       button.classList.toggle("active", button.dataset.lang === language);
     });
     applyStaticText();
+    renderProfileSelector();
     renderPreview();
     renderChange();
     renderRecovery();
@@ -586,7 +754,7 @@
       elements.apply.disabled = true;
     }
     try {
-      const outcome = await invoke("preview_profile", { profileId });
+      const outcome = await invoke("preview_profile", { profileId: state.profileId });
       if (outcome.outcome === "completed") {
         state.preview = outcome.payload;
         renderPreview();
@@ -619,6 +787,18 @@
         setStatus("status.error", { detail: String(error) });
       }
     }
+  }
+
+  async function loadCatalog() {
+    if (!invoke) {
+      return;
+    }
+    try {
+      state.overview = await invoke("catalog_overview");
+    } catch (error) {
+      state.overview = null;
+    }
+    renderCatalog();
   }
 
   async function loadRecovery() {
@@ -938,6 +1118,7 @@
   });
 
   setLanguage("en");
+  loadCatalog();
   loadPreview();
   loadRecovery();
 })();

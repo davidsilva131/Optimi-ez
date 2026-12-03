@@ -116,20 +116,39 @@ pub struct RegistrySettingDefinition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RegistrySettingId {
+    GameDvrHistoricalCapture,
     ProvisionalDwordFixture,
 }
 
 impl RegistrySettingId {
-    pub const ALL: [Self; 1] = [Self::ProvisionalDwordFixture];
+    pub const ALL: [Self; 2] = [
+        Self::GameDvrHistoricalCapture,
+        Self::ProvisionalDwordFixture,
+    ];
+
+    pub const CATALOG: [Self; 1] = [Self::GameDvrHistoricalCapture];
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::GameDvrHistoricalCapture => "game-dvr-historical-capture",
             Self::ProvisionalDwordFixture => "provisional-dword-fixture",
         }
     }
 
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|setting| setting.as_str() == value)
+    }
+
     pub const fn definition(self) -> RegistrySettingDefinition {
         match self {
+            Self::GameDvrHistoricalCapture => RegistrySettingDefinition {
+                hive: RegistryHive::CurrentUser,
+                key_path: r"Software\Microsoft\Windows\CurrentVersion\GameDVR",
+                value_name: "HistoricalCaptureEnabled",
+                value_type: RegistryValueType::Dword,
+            },
             Self::ProvisionalDwordFixture => RegistrySettingDefinition {
                 hive: RegistryHive::CurrentUser,
                 key_path: r"Software\Optimi-ez\SettingsFixture",

@@ -39,7 +39,7 @@ fn observation_surfaces_a_system_error_failure_with_its_code() {
 }
 
 #[test]
-fn evidence_serializes_a_claim_key_instead_of_claim_text() {
+fn evidence_serializes_the_catalog_claim_text() {
     let catalog = Catalog::embedded();
     let action = catalog
         .action(&ActionId::parse("diagtrack-privacy").expect("action id is valid"))
@@ -47,8 +47,11 @@ fn evidence_serializes_a_claim_key_instead_of_claim_text() {
 
     let value = serde_json::to_value(&action.evidence).expect("evidence serializes");
 
-    assert!(value.get("claim").is_none());
-    assert_eq!(value["claim_key"], "claim.diagtrack-privacy");
+    assert!(value.get("claim_key").is_none());
+    assert_eq!(
+        value["claim"],
+        "Disabling DiagTrack is a privacy choice. No measured effect on game performance is claimed or implied."
+    );
 }
 
 #[test]

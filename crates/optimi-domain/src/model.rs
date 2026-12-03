@@ -23,7 +23,7 @@ pub struct Evidence {
     pub url: String,
     pub date: String,
     pub measurement: MeasurementStatus,
-    pub claim_key: String,
+    pub claim: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

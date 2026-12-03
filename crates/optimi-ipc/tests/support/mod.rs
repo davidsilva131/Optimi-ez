@@ -60,7 +60,7 @@ pub fn preview(id: &str) -> Preview {
                 url: "https://learn.microsoft.com".to_owned(),
                 date: "2025-09-11".to_owned(),
                 measurement: MeasurementStatus::NotMeasured,
-                claim_key: "claim.diagtrack-privacy".to_owned(),
+                claim: "Disabling DiagTrack is a privacy choice.".to_owned(),
             },
             operation: Operation::Service {
                 service: "DiagTrack".to_owned(),

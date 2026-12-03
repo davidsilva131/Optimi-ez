@@ -206,11 +206,17 @@
   .mt-4 {
     margin-top: calc(var(--spacing) * 4);
   }
+  .mt-5 {
+    margin-top: calc(var(--spacing) * 5);
+  }
   .mb-3 {
     margin-bottom: calc(var(--spacing) * 3);
   }
   .mb-4 {
     margin-bottom: calc(var(--spacing) * 4);
+  }
+  .block {
+    display: block;
   }
   .flex {
     display: flex;
@@ -514,6 +520,67 @@
     line-height: var(--tw-leading, var(--text-card-title--line-height));
     --tw-font-weight: var(--font-weight-semibold);
     font-weight: var(--font-weight-semibold);
+  }
+  .profile-selector {
+    margin-bottom: calc(var(--spacing) * 4);
+    display: flex;
+    flex-wrap: wrap;
+    gap: calc(var(--spacing) * 2);
+  }
+  .profile-button {
+    cursor: pointer;
+    border-radius: var(--radius-control);
+    border-style: var(--tw-border-style);
+    border-width: 1px;
+    border-color: var(--color-border);
+    background-color: var(--color-panel-strong);
+    padding-inline: calc(var(--spacing) * 3);
+    padding-block: calc(var(--spacing) * 1.5);
+    font-size: var(--text-detail);
+    line-height: var(--tw-leading, var(--text-detail--line-height));
+    --tw-font-weight: var(--font-weight-semibold);
+    font-weight: var(--font-weight-semibold);
+    color: var(--color-muted);
+  }
+  .profile-button:hover:not(.active) {
+    border-color: var(--color-border-hover);
+  }
+  .profile-button.active {
+    border-color: var(--color-accent-border);
+    background-color: var(--color-accent-surface);
+    color: var(--color-accent);
+  }
+  .profile-card {
+    margin-bottom: 14px;
+  }
+  .guide-card {
+    border-color: var(--color-info-border);
+    background-color: var(--color-info-surface);
+  }
+  .guide-badge {
+    border-color: var(--color-info-border);
+    background-color: var(--color-panel);
+    color: var(--color-info);
+  }
+  .guide-summary {
+    margin-top: calc(var(--spacing) * 3);
+    color: var(--color-muted);
+  }
+  .guide-settings {
+    margin-top: var(--spacing);
+    margin-bottom: calc(var(--spacing) * 3);
+    font-size: var(--text-label);
+    line-height: var(--tw-leading, var(--text-label--line-height));
+    color: var(--color-muted);
+    overflow-wrap: anywhere;
+  }
+  .guide-link {
+    display: inline-block;
+    width: fit-content;
+    text-decoration: none;
+  }
+  .guide-card .evidence {
+    margin-top: calc(var(--spacing) * 3);
   }
   .eyebrow {
     display: block;

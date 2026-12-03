@@ -3,6 +3,7 @@ pub mod session;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use optimi_domain::catalog::{Catalog, CatalogOverview};
 use optimi_domain::command::{
     AbandonedTransaction, Consent, RecoveryStatus, Refusal, RestoreReport,
 };
@@ -18,6 +19,11 @@ use tauri::{Manager, State};
 
 struct AppState {
     session: Mutex<Session<WindowsSystemAdapter, ReadOnlyJournal, WorkerClient<PipeTransport>>>,
+}
+
+#[tauri::command]
+fn catalog_overview() -> CatalogOverview {
+    Catalog::embedded().overview()
 }
 
 #[tauri::command]
@@ -137,6 +143,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            catalog_overview,
             preview_profile,
             apply_preview,
             undo_transaction,

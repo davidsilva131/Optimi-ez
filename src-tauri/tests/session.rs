@@ -355,11 +355,16 @@ fn apply_hands_the_reviewed_preview_to_the_worker_and_never_writes_locally() {
     };
     let mut worker_preview = reviewed.clone();
     worker_preview.id = PreviewId::parse("preview-2").expect("preview id is valid");
+    let diagtrack = worker_preview
+        .actions
+        .iter()
+        .find(|action| action.action_id.as_str() == "diagtrack-privacy")
+        .expect("the competitive profile carries the DiagTrack action");
     let change = VerifiedChange {
         transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
         action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
         operation: OperationSnapshot::Service {
-            state: preview_target(&worker_preview.actions[0]),
+            state: preview_target(diagtrack),
         },
     };
     harness
@@ -522,8 +527,13 @@ fn the_session_builds_the_same_catalog_preview_the_domain_exposes() {
     assert_eq!(actual.catalog_version, expected.catalog_version);
     assert_eq!(actual.platform, expected.platform);
     assert_eq!(actual.actions, expected.actions);
+    let diagtrack = actual
+        .actions
+        .iter()
+        .find(|action| action.action_id.as_str() == "diagtrack-privacy")
+        .expect("the competitive profile carries the DiagTrack action");
     assert_eq!(
-        actual.actions[0].observed,
+        diagtrack.observed,
         Observation::observed(OperationSnapshot::Service {
             state: FakeAdapter::running()
         })
@@ -540,11 +550,16 @@ fn closing_the_session_closes_the_worker_connection() {
     };
     let mut worker_preview = reviewed.clone();
     worker_preview.id = PreviewId::parse("preview-2").expect("preview id is valid");
+    let diagtrack = worker_preview
+        .actions
+        .iter()
+        .find(|action| action.action_id.as_str() == "diagtrack-privacy")
+        .expect("the competitive profile carries the DiagTrack action");
     let change = VerifiedChange {
         transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
         action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
         operation: OperationSnapshot::Service {
-            state: preview_target(&worker_preview.actions[0]),
+            state: preview_target(diagtrack),
         },
     };
     harness.script.push(preview_reply(worker_preview, 1));

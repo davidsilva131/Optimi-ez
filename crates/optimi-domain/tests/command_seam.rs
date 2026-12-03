@@ -5,7 +5,7 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use optimi_domain::adapter::SystemAdapter;
-use optimi_domain::catalog::{Catalog, CatalogAction, Profile};
+use optimi_domain::catalog::{Catalog, CatalogAction, Profile, ProfileKind};
 use optimi_domain::command::{
     AbandonConsent, AbandonedTransaction, BuildChangeConfirmation, CommandFailure, CommandOutcome,
     Consent, DomainService, RecoveryStatus, Refusal, RegistryRestorePlan, RestoreDiff,
@@ -795,7 +795,7 @@ fn fixture_evidence() -> Evidence {
         url: "https://example.invalid/evidence".to_owned(),
         date: "2026-01-01".to_owned(),
         measurement: MeasurementStatus::NotMeasured,
-        claim_key: "claim.diagtrack-privacy".to_owned(),
+        claim: "Disabling DiagTrack is a privacy choice.".to_owned(),
     }
 }
 
@@ -812,13 +812,13 @@ fn recording_domain(
     RecordingJournal,
 ) {
     let journal = RecordingJournal::new(adapter.events());
-    let domain = DomainService::new(adapter, journal.clone());
+    let domain = fixture_domain(adapter, journal.clone());
     (domain, journal)
 }
 
 #[test]
 fn preview_reports_observed_service_state() {
-    let domain = DomainService::new(ready_adapter(), MemoryJournal::new());
+    let domain = fixture_domain(ready_adapter(), MemoryJournal::new());
 
     let preview = completed_preview(domain.preview(&profile()));
 
@@ -853,7 +853,7 @@ fn preview_reports_observed_service_state() {
 
 #[test]
 fn preview_marks_already_disabled_service_as_no_op() {
-    let domain = DomainService::new(
+    let domain = fixture_domain(
         FakeSystemAdapter::new().with_service("DiagTrack", target_state()),
         MemoryJournal::new(),
     );
@@ -869,7 +869,7 @@ fn preview_marks_already_disabled_service_as_no_op() {
 
 #[test]
 fn preview_surfaces_service_read_failure_as_unknown() {
-    let domain = DomainService::new(
+    let domain = fixture_domain(
         FakeSystemAdapter::new().with_service_failure("DiagTrack", ReadFailure::AccessDenied),
         MemoryJournal::new(),
     );
@@ -891,7 +891,7 @@ fn preview_surfaces_service_read_failure_as_unknown() {
 
 #[test]
 fn preview_blocks_unsupported_windows_build() {
-    let domain = DomainService::new(
+    let domain = fixture_domain(
         FakeSystemAdapter::new()
             .with_version(WindowsVersion {
                 major: 10,
@@ -915,7 +915,7 @@ fn preview_blocks_unsupported_windows_build() {
 
 #[test]
 fn preview_blocks_windows_server_2025_on_its_own_build_number() {
-    let domain = DomainService::new(
+    let domain = fixture_domain(
         FakeSystemAdapter::new()
             .with_version(WindowsVersion {
                 major: 10,
@@ -939,7 +939,7 @@ fn preview_blocks_windows_server_2025_on_its_own_build_number() {
 
 #[test]
 fn preview_supports_windows_11_client_on_the_same_build_number() {
-    let domain = DomainService::new(
+    let domain = fixture_domain(
         FakeSystemAdapter::new()
             .with_version(WindowsVersion {
                 major: 10,
@@ -960,7 +960,7 @@ fn preview_supports_windows_11_client_on_the_same_build_number() {
 
 #[test]
 fn preview_reports_unknown_platform_when_version_read_fails() {
-    let domain = DomainService::new(
+    let domain = fixture_domain(
         FakeSystemAdapter::new()
             .with_version_failure(ReadFailure::SystemError { code: 1 })
             .with_service("DiagTrack", running_automatic()),
@@ -979,7 +979,7 @@ fn preview_reports_unknown_platform_when_version_read_fails() {
 
 #[test]
 fn preview_keeps_other_reads_when_identity_and_power_plan_fail() {
-    let domain = DomainService::new(
+    let domain = fixture_domain(
         FakeSystemAdapter::new()
             .with_identity_failure(ReadFailure::UnsupportedPlatform)
             .with_power_plan_failure(ReadFailure::NotFound)
@@ -1049,7 +1049,7 @@ fn apply_skips_transaction_ids_already_in_the_journal() {
     journal
         .append(journaled_transaction("tx-1", TransactionState::Verified))
         .expect("existing transaction is journaled");
-    let domain = DomainService::new(adapter, journal.clone());
+    let domain = fixture_domain(adapter, journal.clone());
 
     let preview = completed_preview(domain.preview(&profile()));
     let change = completed_change(domain.apply(&preview.id, &consent(&preview)));
@@ -1473,7 +1473,7 @@ fn apply_refuses_while_recovery_is_pending() {
 fn a_second_apply_is_refused_while_a_write_is_in_flight() {
     let adapter = ready_adapter();
     let blocking = adapter.block_writes();
-    let domain = Arc::new(DomainService::new(adapter.clone(), MemoryJournal::new()));
+    let domain = Arc::new(fixture_domain(adapter.clone(), MemoryJournal::new()));
     let preview = completed_preview(domain.preview(&profile()));
     let consent = consent(&preview);
 
@@ -1706,7 +1706,7 @@ fn undo_rechecks_the_anti_cheat_gate() {
 
 #[test]
 fn recovery_status_is_clean_with_no_pending_transactions() {
-    let domain = DomainService::new(ready_adapter(), MemoryJournal::new());
+    let domain = fixture_domain(ready_adapter(), MemoryJournal::new());
 
     let status = completed_status(domain.recovery_status());
 
@@ -1846,7 +1846,7 @@ fn clear_history_fails_without_deleting_when_the_journal_cannot_be_read() {
 
 #[test]
 fn apply_refuses_consent_for_a_different_preview() {
-    let domain = DomainService::new(ready_adapter(), MemoryJournal::new());
+    let domain = fixture_domain(ready_adapter(), MemoryJournal::new());
 
     let outcome = domain.apply(
         &PreviewId::parse("preview-1").expect("preview id is valid"),
@@ -1925,7 +1925,7 @@ fn abandon_closes_a_transaction_whose_service_disappeared() {
             TransactionState::RecoveryRequired,
         ))
         .expect("pending transaction is journaled");
-    let domain = DomainService::new(adapter.clone(), journal.clone());
+    let domain = fixture_domain(adapter.clone(), journal.clone());
     let transaction_id = TransactionId::parse("tx-1").expect("transaction id is valid");
 
     let outcome = domain.undo(&transaction_id);
@@ -1978,7 +1978,7 @@ fn abandon_refuses_a_transaction_that_can_still_be_restored() {
     journal
         .append(journaled_transaction("tx-1", TransactionState::Verified))
         .expect("verified transaction is journaled");
-    let domain = DomainService::new(adapter.clone(), journal.clone());
+    let domain = fixture_domain(adapter.clone(), journal.clone());
     let transaction_id = TransactionId::parse("tx-1").expect("transaction id is valid");
 
     let outcome = domain.abandon(&AbandonConsent {
@@ -2006,7 +2006,7 @@ fn abandon_refuses_consent_for_another_service() {
             TransactionState::RecoveryRequired,
         ))
         .expect("pending transaction is journaled");
-    let domain = DomainService::new(adapter.clone(), journal.clone());
+    let domain = fixture_domain(adapter.clone(), journal.clone());
 
     let outcome = domain.abandon(&AbandonConsent {
         transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
@@ -2026,7 +2026,7 @@ fn abandon_refuses_consent_for_another_service() {
 
 #[test]
 fn abandon_refuses_an_unknown_transaction() {
-    let domain = DomainService::new(FakeSystemAdapter::new(), MemoryJournal::new());
+    let domain = fixture_domain(FakeSystemAdapter::new(), MemoryJournal::new());
 
     let outcome = domain.abandon(&AbandonConsent {
         transaction_id: TransactionId::parse("tx-99").expect("transaction id is valid"),
@@ -2097,7 +2097,7 @@ fn restore_all_reports_transactions_it_cannot_restore() {
 
 #[test]
 fn unknown_profile_is_refused() {
-    let domain = DomainService::new(FakeSystemAdapter::new(), MemoryJournal::new());
+    let domain = fixture_domain(FakeSystemAdapter::new(), MemoryJournal::new());
 
     let outcome = domain.preview(&ProfileId::parse("missing").expect("profile id is valid"));
 
@@ -2111,7 +2111,7 @@ fn unknown_profile_is_refused() {
 
 #[test]
 fn preview_ids_are_unique() {
-    let domain = DomainService::new(ready_adapter(), MemoryJournal::new());
+    let domain = fixture_domain(ready_adapter(), MemoryJournal::new());
 
     let first = completed_preview(domain.preview(&profile()));
     let second = completed_preview(domain.preview(&profile()));
@@ -2168,8 +2168,36 @@ fn catalog_with(actions: Vec<CatalogAction>) -> Catalog {
         actions,
         vec![Profile {
             id: profile(),
+            version: "test".to_owned(),
+            kind: ProfileKind::Base,
             action_ids,
+            base_profile_id: None,
+            evidence: fixture_evidence(),
         }],
+    )
+}
+
+fn fixture_domain<A: SystemAdapter, J: JournalStore>(
+    adapter: A,
+    journal: J,
+) -> DomainService<A, J> {
+    let action = catalog_action("diagtrack-privacy", "DiagTrack", target_state());
+    let action_id = action.id.clone();
+    DomainService::with_catalog(
+        adapter,
+        journal,
+        Catalog::new(
+            "test",
+            vec![action],
+            vec![Profile {
+                id: profile(),
+                version: "test".to_owned(),
+                kind: ProfileKind::Base,
+                action_ids: vec![action_id],
+                base_profile_id: None,
+                evidence: fixture_evidence(),
+            }],
+        ),
     )
 }
 
@@ -2178,7 +2206,7 @@ fn a_pending_transaction_is_restorable_after_the_service_restarts() {
     let path = temporary_journal_path();
     let adapter = ready_adapter();
     adapter.set_write_mode(WriteMode::Ignore);
-    let domain = DomainService::new(adapter.clone(), FileJournal::new(&path, journal_key()));
+    let domain = fixture_domain(adapter.clone(), FileJournal::new(&path, journal_key()));
 
     let preview = completed_preview(domain.preview(&profile()));
     assert!(matches!(
@@ -2202,7 +2230,7 @@ fn a_pending_transaction_is_restorable_after_the_service_restarts() {
     drop(domain);
 
     adapter.set_write_mode(WriteMode::Apply);
-    let restarted = DomainService::new(adapter.clone(), FileJournal::new(&path, journal_key()));
+    let restarted = fixture_domain(adapter.clone(), FileJournal::new(&path, journal_key()));
     let status = completed_status(restarted.recovery_status());
     assert!(!status.writes_permitted);
     assert_eq!(pending_ids(&status), vec!["tx-1"]);
@@ -2233,7 +2261,7 @@ fn a_transaction_journaled_before_its_write_is_marked_restored_after_a_restart()
     FileJournal::new(&path, journal_key())
         .append(journaled_transaction("tx-1", TransactionState::Applying))
         .expect("interrupted transaction is journaled");
-    let domain = DomainService::new(adapter.clone(), FileJournal::new(&path, journal_key()));
+    let domain = fixture_domain(adapter.clone(), FileJournal::new(&path, journal_key()));
     let transaction_id = TransactionId::parse("tx-1").expect("transaction id is valid");
 
     let restored = completed_change(domain.restore_transaction(&transaction_id));
@@ -2286,11 +2314,11 @@ fn apply_refuses_a_transient_service_state_before_writing() {
 fn a_second_domain_cannot_write_while_another_holds_the_journal_lock() {
     let path = temporary_journal_path();
     let adapter = ready_adapter();
-    let first_domain = Arc::new(DomainService::new(
+    let first_domain = Arc::new(fixture_domain(
         adapter.clone(),
         FileJournal::new(&path, journal_key()),
     ));
-    let second_domain = DomainService::new(adapter.clone(), FileJournal::new(&path, journal_key()));
+    let second_domain = fixture_domain(adapter.clone(), FileJournal::new(&path, journal_key()));
     let first_preview = completed_preview(first_domain.preview(&profile()));
     let second_preview = completed_preview(second_domain.preview(&profile()));
     let blocking = adapter.block_writes();
@@ -2340,7 +2368,7 @@ fn restore_recovers_a_partial_write_the_journal_observed() {
             partial,
         ))
         .expect("interrupted transaction is journaled");
-    let domain = DomainService::new(adapter.clone(), journal.clone());
+    let domain = fixture_domain(adapter.clone(), journal.clone());
     let transaction_id = TransactionId::parse("tx-1").expect("transaction id is valid");
 
     let restored = completed_change(domain.restore_transaction(&transaction_id));
@@ -2397,7 +2425,7 @@ fn restore_all_recovers_a_transaction_interrupted_after_restoring_was_journaled(
             target_state(),
         ))
         .expect("interrupted restore is journaled");
-    let domain = DomainService::new(adapter.clone(), journal.clone());
+    let domain = fixture_domain(adapter.clone(), journal.clone());
 
     let report = completed_report(domain.restore_all());
 
@@ -2430,7 +2458,7 @@ fn restore_refuses_a_partial_write_the_journal_never_observed() {
             running_automatic(),
         ))
         .expect("interrupted transaction is journaled");
-    let domain = DomainService::new(adapter.clone(), journal.clone());
+    let domain = fixture_domain(adapter.clone(), journal.clone());
     let transaction_id = TransactionId::parse("tx-1").expect("transaction id is valid");
 
     let outcome = domain.restore_transaction(&transaction_id);
@@ -2491,7 +2519,7 @@ fn undo_refuses_a_state_that_mixes_the_snapshot_with_the_target() {
             target_state(),
         ))
         .expect("verified transaction is journaled");
-    let domain = DomainService::new(adapter.clone(), journal.clone());
+    let domain = fixture_domain(adapter.clone(), journal.clone());
 
     let outcome = domain.undo(&TransactionId::parse("tx-1").expect("transaction id is valid"));
 
@@ -3537,7 +3565,7 @@ fn undo_refuses_a_registry_build_change_without_confirmation_and_writes_nothing(
     assert_eq!(
         outcome,
         CommandOutcome::Refused(Refusal::RegistryWindowsBuildChanged {
-            plan: RegistryRestorePlan {
+            plan: Box::new(RegistryRestorePlan {
                 transaction_id: transaction_id.clone(),
                 setting: registry_setting(),
                 recorded_windows: WindowsVersion {
@@ -3554,7 +3582,7 @@ fn undo_refuses_a_registry_build_change_without_confirmation_and_writes_nothing(
                 },
                 snapshot: RegistrySnapshot::present(registry_prior()),
                 current: Some(RegistrySnapshot::present(registry_target())),
-            }
+            }),
         })
     );
     assert_eq!(adapter.registry_write_count(), 0);
