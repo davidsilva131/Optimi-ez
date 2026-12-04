@@ -1,6 +1,8 @@
 use optimi_domain::catalog::Catalog;
 use optimi_domain::command::{
-    Refusal, RestoreDiff, RestoreFieldDiff, RestoreFieldStatus, RestorePlan,
+    Refusal, RestoreAllConsent, RestoreAllItem, RestoreAllItemResult, RestoreAllItemStatus,
+    RestoreAllPreview, RestoreAllPreviewTransaction, RestoreAllReport, RestoreDiff,
+    RestoreFieldDiff, RestoreFieldStatus, RestorePlan, RestorePurpose,
 };
 use optimi_domain::id::{ActionId, ProfileId, ProfileRunId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, JournalOperation, JournalRecord};
@@ -310,4 +312,164 @@ fn a_journal_record_carries_its_optional_profile_run_id() {
     record.profile_run_id = Some(ProfileRunId::parse("run-1").expect("profile run id is valid"));
     let owned = serde_json::to_value(&record).expect("owned record serializes");
     assert_eq!(owned["profile_run_id"], "run-1");
+}
+
+#[test]
+fn restore_all_preview_and_consent_serialize_the_reviewed_set_and_purpose() {
+    let running = ServiceState {
+        run_state: ServiceRunState::Running,
+        start_type: ServiceStartType::Automatic,
+        delayed_start: true,
+    };
+    let target = ServiceState {
+        run_state: ServiceRunState::Stopped,
+        start_type: ServiceStartType::Disabled,
+        delayed_start: false,
+    };
+    let preview = RestoreAllPreview {
+        id: optimi_domain::id::PreviewId::parse("preview-1").expect("preview id is valid"),
+        transactions: vec![RestoreAllPreviewTransaction {
+            transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
+            action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+            snapshot: Some(OperationSnapshot::Service { state: running }),
+            observed: Observation::observed(OperationSnapshot::Service { state: target }),
+            status: RestoreAllItemStatus::Ready,
+        }],
+    };
+
+    assert_eq!(
+        serde_json::to_value(&preview).expect("restore all preview serializes"),
+        json!({
+            "id": "preview-1",
+            "transactions": [{
+                "transaction_id": "tx-1",
+                "action_id": "diagtrack-privacy",
+                "snapshot": {
+                    "kind": "service",
+                    "state": {
+                        "run_state": "running",
+                        "start_type": "automatic",
+                        "delayed_start": true
+                    }
+                },
+                "observed": {
+                    "state": "observed",
+                    "value": {
+                        "kind": "service",
+                        "state": {
+                            "run_state": "stopped",
+                            "start_type": "disabled",
+                            "delayed_start": false
+                        }
+                    }
+                },
+                "status": "ready"
+            }]
+        })
+    );
+
+    let consent = RestoreAllConsent {
+        preview_id: preview.id.clone(),
+        transaction_ids: vec![TransactionId::parse("tx-1").expect("transaction id is valid")],
+        purpose: RestorePurpose::UserRequested,
+    };
+    assert_eq!(
+        serde_json::to_value(&consent).expect("restore all consent serializes"),
+        json!({
+            "preview_id": "preview-1",
+            "transaction_ids": ["tx-1"],
+            "purpose": { "kind": "user_requested" }
+        })
+    );
+
+    let switch = RestoreAllConsent {
+        purpose: RestorePurpose::SwitchTo(ProfileSelectionSnapshot {
+            profile_id: ProfileId::parse("competitive").expect("profile id is valid"),
+            catalog_version: "test-catalog".to_owned(),
+            action_ids: vec![ActionId::parse("sysmain-service").expect("action id is valid")],
+        }),
+        ..consent
+    };
+    assert_eq!(
+        serde_json::to_value(&switch).expect("switch purpose serializes"),
+        json!({
+            "preview_id": "preview-1",
+            "transaction_ids": ["tx-1"],
+            "purpose": {
+                "kind": "switch_to",
+                "profile_id": "competitive",
+                "catalog_version": "test-catalog",
+                "action_ids": ["sysmain-service"]
+            }
+        })
+    );
+    let encoded = serde_json::to_vec(&switch).expect("switch consent encodes");
+    assert_eq!(
+        serde_json::from_slice::<RestoreAllConsent>(&encoded).expect("switch consent decodes"),
+        switch
+    );
+}
+
+#[test]
+fn restore_all_report_serializes_each_action_outcome() {
+    let report = RestoreAllReport {
+        items: vec![
+            RestoreAllItem {
+                transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
+                action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+                result: RestoreAllItemResult::Restored(VerifiedChange {
+                    transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
+                    action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+                    operation: OperationSnapshot::Service {
+                        state: ServiceState {
+                            run_state: ServiceRunState::Running,
+                            start_type: ServiceStartType::Automatic,
+                            delayed_start: true,
+                        },
+                    },
+                }),
+            },
+            RestoreAllItem {
+                transaction_id: TransactionId::parse("tx-2").expect("transaction id is valid"),
+                action_id: ActionId::parse("sysmain-service").expect("action id is valid"),
+                result: RestoreAllItemResult::NotAttempted,
+            },
+        ],
+        complete: false,
+        recovery: None,
+    };
+
+    assert_eq!(
+        serde_json::to_value(&report).expect("restore all report serializes"),
+        json!({
+            "items": [
+                {
+                    "transaction_id": "tx-1",
+                    "action_id": "diagtrack-privacy",
+                    "result": {
+                        "result": "restored",
+                        "payload": {
+                            "transaction_id": "tx-1",
+                            "action_id": "diagtrack-privacy",
+                            "operation": {
+                                "kind": "service",
+                                "state": {
+                                    "run_state": "running",
+                                    "start_type": "automatic",
+                                    "delayed_start": true
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "transaction_id": "tx-2",
+                    "action_id": "sysmain-service",
+                    "result": { "result": "not_attempted" }
+                }
+            ],
+            "complete": false,
+            "recovery": null
+        })
+    );
 }

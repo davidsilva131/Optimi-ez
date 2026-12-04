@@ -1,7 +1,8 @@
 use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::command::{
     AbandonConsent, AbandonedTransaction, BuildChangeConfirmation, CommandOutcome, Consent,
-    DomainService, RecoveryStatus, RestoreReport,
+    DomainService, RecoveryReport, RecoveryStatus, RestoreAllConsent, RestoreAllPreview,
+    RestoreAllReport,
 };
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, JournalStore};
@@ -25,7 +26,12 @@ pub trait WorkerCommands {
         transaction_id: &TransactionId,
         confirmed_build: Option<u32>,
     ) -> CommandOutcome<VerifiedChange>;
-    fn restore_all(&self) -> CommandOutcome<RestoreReport>;
+    fn recover_pending_transactions(&self) -> CommandOutcome<RecoveryReport>;
+    fn preview_restore_all(&self) -> CommandOutcome<RestoreAllPreview>;
+    fn restore_all_managed_changes(
+        &self,
+        consent: &RestoreAllConsent,
+    ) -> CommandOutcome<RestoreAllReport>;
     fn abandon(
         &self,
         transaction_id: &TransactionId,
@@ -70,8 +76,19 @@ impl<A: SystemAdapter, J: JournalStore> WorkerCommands for DomainService<A, J> {
         }
     }
 
-    fn restore_all(&self) -> CommandOutcome<RestoreReport> {
-        DomainService::restore_all(self)
+    fn recover_pending_transactions(&self) -> CommandOutcome<RecoveryReport> {
+        DomainService::recover_pending_transactions(self)
+    }
+
+    fn preview_restore_all(&self) -> CommandOutcome<RestoreAllPreview> {
+        DomainService::preview_restore_all(self)
+    }
+
+    fn restore_all_managed_changes(
+        &self,
+        consent: &RestoreAllConsent,
+    ) -> CommandOutcome<RestoreAllReport> {
+        DomainService::restore_all_managed_changes(self, consent)
     }
 
     fn abandon(
@@ -148,7 +165,15 @@ fn handle<C: WorkerCommands>(commands: &C, request: Request) -> ResponseBody {
         Command::RestoreTransaction(request) => ResponseBody::Restore(
             commands.restore_transaction(&request.transaction_id, request.confirmed_build),
         ),
-        Command::RestoreAll => ResponseBody::RestoreAll(commands.restore_all()),
+        Command::PreviewRestoreAll => {
+            ResponseBody::RestoreAllPreview(commands.preview_restore_all())
+        }
+        Command::RecoverPendingTransactions => {
+            ResponseBody::RecoverPendingTransactions(commands.recover_pending_transactions())
+        }
+        Command::RestoreAllManagedChanges(consent) => {
+            ResponseBody::RestoreAllManagedChanges(commands.restore_all_managed_changes(&consent))
+        }
         Command::Abandon(request) => {
             ResponseBody::Abandon(commands.abandon(&request.transaction_id, &request.service))
         }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -121,6 +122,17 @@ pub enum Refusal {
         transaction_id: String,
         pending: Vec<String>,
     },
+    PendingRecoveryBlocksManagedRestore {
+        pending: Vec<String>,
+    },
+    RestorePreviewNotCurrent {
+        preview_id: String,
+    },
+    RestoreAllConsentMismatch,
+    RestorePurposeUnsupported,
+    RestoreOutcomeUncertain {
+        transaction_id: String,
+    },
     WindowsBuildChanged {
         plan: RestorePlan,
     },
@@ -198,7 +210,7 @@ pub struct AbandonedTransaction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RestoreObstacle {
+pub struct RecoveryObstacle {
     pub transaction_id: TransactionId,
     pub action_id: ActionId,
     pub state: TransactionState,
@@ -206,9 +218,74 @@ pub struct RestoreObstacle {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RestoreReport {
+pub struct RecoveryReport {
     pub restored: Vec<VerifiedChange>,
-    pub blocked: Vec<RestoreObstacle>,
+    pub blocked: Vec<RecoveryObstacle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreAllPreview {
+    pub id: PreviewId,
+    pub transactions: Vec<RestoreAllPreviewTransaction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreAllPreviewTransaction {
+    pub transaction_id: TransactionId,
+    pub action_id: ActionId,
+    pub snapshot: Option<OperationSnapshot>,
+    pub observed: Observation<OperationSnapshot>,
+    pub status: RestoreAllItemStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreAllItemStatus {
+    Ready,
+    AlreadyAtSnapshot,
+    Conflict,
+    Unknown,
+    NotRestorable,
+    BuildChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreAllConsent {
+    pub preview_id: PreviewId,
+    pub transaction_ids: Vec<TransactionId>,
+    pub purpose: RestorePurpose,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RestorePurpose {
+    UserRequested,
+    SwitchTo(ProfileSelectionSnapshot),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreAllReport {
+    pub items: Vec<RestoreAllItem>,
+    pub complete: bool,
+    pub recovery: Option<RecoveryStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreAllItem {
+    pub transaction_id: TransactionId,
+    pub action_id: ActionId,
+    pub result: RestoreAllItemResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", content = "payload", rename_all = "snake_case")]
+pub enum RestoreAllItemResult {
+    Restored(VerifiedChange),
+    Blocked(Refusal),
+    NotAttempted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +475,7 @@ pub struct DomainService<A, J> {
     transaction_sequence: AtomicU64,
     profile_run_sequence: AtomicU64,
     previews: Mutex<Vec<IssuedPreview>>,
+    restore_previews: Mutex<Vec<RestoreAllPreview>>,
     write_gate: Mutex<WriteGate>,
 }
 
@@ -429,6 +507,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
             transaction_sequence: AtomicU64::new(0),
             profile_run_sequence: AtomicU64::new(0),
             previews: Mutex::new(Vec::new()),
+            restore_previews: Mutex::new(Vec::new()),
             write_gate: Mutex::new(WriteGate { in_flight: false }),
         }
     }
@@ -970,7 +1049,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
         self.restore_locked(&confirmation.transaction_id, Some(confirmation))
     }
 
-    pub fn restore_all(&self) -> CommandOutcome<RestoreReport> {
+    pub fn recover_pending_transactions(&self) -> CommandOutcome<RecoveryReport> {
         let _guard = match self.begin_write() {
             WriteStart::Acquired(guard) => guard,
             WriteStart::Busy => return CommandOutcome::Refused(Refusal::WriteInProgress),
@@ -996,7 +1075,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 .expect("pending transaction ids come from the journal");
             match self.restore_locked(&transaction_id, None) {
                 CommandOutcome::Completed(change) => restored.push(change),
-                CommandOutcome::Refused(refusal) => blocked.push(RestoreObstacle {
+                CommandOutcome::Refused(refusal) => blocked.push(RecoveryObstacle {
                     transaction_id: transaction_id.clone(),
                     action_id: record.action_id.clone(),
                     state: record.state,
@@ -1008,7 +1087,179 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 CommandOutcome::Failed(failure) => return CommandOutcome::Failed(failure),
             }
         }
-        CommandOutcome::Completed(RestoreReport { restored, blocked })
+        CommandOutcome::Completed(RecoveryReport { restored, blocked })
+    }
+
+    pub fn preview_restore_all(&self) -> CommandOutcome<RestoreAllPreview> {
+        let records = match self.journal.records() {
+            Ok(records) => records,
+            Err(_) => return CommandOutcome::Failed(CommandFailure::JournalRead),
+        };
+        let runs = match self.journal.profile_runs() {
+            Ok(runs) => runs,
+            Err(_) => return CommandOutcome::Failed(CommandFailure::JournalRead),
+        };
+        if let Err(refusal) = self.managed_restore_state(&records, &runs) {
+            return CommandOutcome::Refused(refusal);
+        }
+        let status = reconcile(&runs, &records);
+        let managed = managed_transaction_ids(&status, &records);
+        let current_build = self
+            .adapter
+            .windows_version()
+            .ok()
+            .map(|version| version.build);
+        let transactions = records
+            .iter()
+            .rev()
+            .filter(|record| managed.contains(&record.transaction_id))
+            .map(|record| {
+                let snapshot = record.operation.snapshot();
+                let observed = self.observe(&record.operation.operation());
+                let status = if self.record_matches_catalog(record) {
+                    restore_preview_status(record, snapshot.as_ref(), &observed, current_build)
+                } else {
+                    RestoreAllItemStatus::NotRestorable
+                };
+                RestoreAllPreviewTransaction {
+                    transaction_id: record.transaction_id.clone(),
+                    action_id: record.action_id.clone(),
+                    snapshot: snapshot.clone(),
+                    observed: observed.clone(),
+                    status,
+                }
+            })
+            .collect();
+        let preview = RestoreAllPreview {
+            id: self.next_preview_id(),
+            transactions,
+        };
+        let mut previews = lock(&self.restore_previews);
+        previews.clear();
+        previews.push(preview.clone());
+        CommandOutcome::Completed(preview)
+    }
+
+    pub fn restore_all_managed_changes(
+        &self,
+        consent: &RestoreAllConsent,
+    ) -> CommandOutcome<RestoreAllReport> {
+        if matches!(consent.purpose, RestorePurpose::SwitchTo(_)) {
+            return CommandOutcome::Refused(Refusal::RestorePurposeUnsupported);
+        }
+        let _guard = match self.begin_write() {
+            WriteStart::Acquired(guard) => guard,
+            WriteStart::Busy => return CommandOutcome::Refused(Refusal::WriteInProgress),
+            WriteStart::Unavailable => {
+                return CommandOutcome::Failed(CommandFailure::JournalWrite);
+            }
+        };
+        let records = match self.journal.records() {
+            Ok(records) => records,
+            Err(_) => return CommandOutcome::Failed(CommandFailure::JournalRead),
+        };
+        let runs = match self.journal.profile_runs() {
+            Ok(runs) => runs,
+            Err(_) => return CommandOutcome::Failed(CommandFailure::JournalRead),
+        };
+        if let Err(refusal) = self.managed_restore_state(&records, &runs) {
+            return CommandOutcome::Refused(refusal);
+        }
+        let preview = match self.restore_preview(&consent.preview_id) {
+            Some(preview) => preview,
+            None => {
+                return CommandOutcome::Refused(Refusal::RestorePreviewNotCurrent {
+                    preview_id: consent.preview_id.to_string(),
+                });
+            }
+        };
+        let status = reconcile(&runs, &records);
+        let managed = managed_transaction_ids(&status, &records);
+        let preview_ids: Vec<TransactionId> = preview
+            .transactions
+            .iter()
+            .map(|transaction| transaction.transaction_id.clone())
+            .collect();
+        if consent.transaction_ids != preview_ids || preview_ids != managed {
+            return CommandOutcome::Refused(Refusal::RestoreAllConsentMismatch);
+        }
+        self.consume_restore_preview(&consent.preview_id);
+        let mut items = Vec::with_capacity(preview_ids.len());
+        let mut recovery = None;
+        let mut stopped = false;
+        for transaction_id in &preview_ids {
+            let record = records
+                .iter()
+                .find(|record| &record.transaction_id == transaction_id)
+                .expect("restore targets come from the journal");
+            if stopped {
+                items.push(RestoreAllItem {
+                    transaction_id: transaction_id.clone(),
+                    action_id: record.action_id.clone(),
+                    result: RestoreAllItemResult::NotAttempted,
+                });
+                continue;
+            }
+            match self.restore_locked(transaction_id, None) {
+                CommandOutcome::Completed(change) => items.push(RestoreAllItem {
+                    transaction_id: transaction_id.clone(),
+                    action_id: record.action_id.clone(),
+                    result: RestoreAllItemResult::Restored(change),
+                }),
+                CommandOutcome::Refused(refusal) => {
+                    stopped = true;
+                    items.push(RestoreAllItem {
+                        transaction_id: transaction_id.clone(),
+                        action_id: record.action_id.clone(),
+                        result: RestoreAllItemResult::Blocked(refusal),
+                    });
+                }
+                CommandOutcome::RecoveryRequired(status) => {
+                    stopped = true;
+                    recovery = Some(status);
+                    items.push(RestoreAllItem {
+                        transaction_id: transaction_id.clone(),
+                        action_id: record.action_id.clone(),
+                        result: RestoreAllItemResult::Blocked(Refusal::RestoreOutcomeUncertain {
+                            transaction_id: transaction_id.to_string(),
+                        }),
+                    });
+                }
+                CommandOutcome::Failed(failure) => return CommandOutcome::Failed(failure),
+            }
+        }
+        let complete = items
+            .iter()
+            .all(|item| matches!(item.result, RestoreAllItemResult::Restored(_)));
+        CommandOutcome::Completed(RestoreAllReport {
+            items,
+            complete,
+            recovery,
+        })
+    }
+
+    fn managed_restore_state(
+        &self,
+        records: &[JournalRecord],
+        runs: &[ProfileRun],
+    ) -> Result<(), Refusal> {
+        let pending: Vec<String> = records
+            .iter()
+            .filter(|record| record.state.is_pending())
+            .map(|record| record.transaction_id.to_string())
+            .collect();
+        if !pending.is_empty() {
+            return Err(Refusal::PendingRecoveryBlocksManagedRestore { pending });
+        }
+        if let Some(blocker) = reconcile(runs, records).blocker {
+            if !matches!(blocker, ProfileBlocker::LegacyManagedChanges { .. }) {
+                return Err(Refusal::ProfileStateBlocked { blocker });
+            }
+        }
+        if let Some(blocker) = self.untrusted_profile_action(runs) {
+            return Err(Refusal::ProfileStateBlocked { blocker });
+        }
+        Ok(())
     }
 
     pub fn abandon(&self, consent: &AbandonConsent) -> CommandOutcome<AbandonedTransaction> {
@@ -1673,6 +1924,17 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
             .cloned()
     }
 
+    fn restore_preview(&self, preview_id: &PreviewId) -> Option<RestoreAllPreview> {
+        lock(&self.restore_previews)
+            .iter()
+            .find(|preview| &preview.id == preview_id)
+            .cloned()
+    }
+
+    fn consume_restore_preview(&self, preview_id: &PreviewId) {
+        lock(&self.restore_previews).retain(|preview| &preview.id != preview_id);
+    }
+
     fn consume_preview(&self, preview_id: &PreviewId) {
         lock(&self.previews).retain(|issued| &issued.preview.id != preview_id);
     }
@@ -1981,6 +2243,98 @@ fn recovery_status(records: &[JournalRecord]) -> RecoveryStatus {
         terminal_transactions,
         writes_permitted,
         blocker: (!writes_permitted).then_some(WriteBlocker::PendingRecovery),
+    }
+}
+
+fn managed_transaction_ids(
+    status: &ProfileStatus,
+    records: &[JournalRecord],
+) -> Vec<TransactionId> {
+    let managed: HashSet<TransactionId> = status
+        .managed_transactions
+        .iter()
+        .chain(status.legacy_managed_changes.iter())
+        .filter(|change| change.state == TransactionState::Verified)
+        .map(|change| change.transaction_id.clone())
+        .collect();
+    records
+        .iter()
+        .rev()
+        .filter(|record| managed.contains(&record.transaction_id))
+        .map(|record| record.transaction_id.clone())
+        .collect()
+}
+
+fn restore_preview_status(
+    record: &JournalRecord,
+    snapshot: Option<&OperationSnapshot>,
+    observed: &Observation<OperationSnapshot>,
+    current_build: Option<u32>,
+) -> RestoreAllItemStatus {
+    if current_build.is_some_and(|build| build != record.windows_version.build) {
+        return RestoreAllItemStatus::BuildChanged;
+    }
+    let Some(snapshot) = snapshot else {
+        return RestoreAllItemStatus::NotRestorable;
+    };
+    match (&record.operation, snapshot, observed) {
+        (
+            JournalOperation::Service {
+                snapshot: service_snapshot,
+                target,
+                observed: recorded,
+                ..
+            },
+            OperationSnapshot::Service {
+                state: snapshot_state,
+            },
+            observed,
+        ) => {
+            if !service_snapshot.existed || !snapshot_state.run_state.is_settled() {
+                return RestoreAllItemStatus::NotRestorable;
+            }
+            match observed {
+                Observation::Unavailable { .. } => RestoreAllItemStatus::Unknown,
+                Observation::Observed {
+                    value: OperationSnapshot::Service { state },
+                } => {
+                    match service_restoration(*snapshot_state, *target, recorded.clone(), *state) {
+                        Restoration::AlreadyAtSnapshot => RestoreAllItemStatus::AlreadyAtSnapshot,
+                        Restoration::Rewrite => RestoreAllItemStatus::Ready,
+                        Restoration::Conflict => RestoreAllItemStatus::Conflict,
+                    }
+                }
+                Observation::Observed { .. } => RestoreAllItemStatus::NotRestorable,
+            }
+        }
+        (
+            JournalOperation::Registry {
+                snapshot: registry_snapshot,
+                target,
+                observed: recorded,
+                ..
+            },
+            OperationSnapshot::Registry {
+                snapshot: snapshot_snapshot,
+            },
+            observed,
+        ) => {
+            if registry_snapshot != snapshot_snapshot {
+                return RestoreAllItemStatus::NotRestorable;
+            }
+            match observed {
+                Observation::Unavailable { .. } => RestoreAllItemStatus::Unknown,
+                Observation::Observed {
+                    value: OperationSnapshot::Registry { snapshot: current },
+                } => match registry_restoration(registry_snapshot, target, recorded, current) {
+                    Restoration::AlreadyAtSnapshot => RestoreAllItemStatus::AlreadyAtSnapshot,
+                    Restoration::Rewrite => RestoreAllItemStatus::Ready,
+                    Restoration::Conflict => RestoreAllItemStatus::Conflict,
+                },
+                Observation::Observed { .. } => RestoreAllItemStatus::NotRestorable,
+            }
+        }
+        _ => RestoreAllItemStatus::NotRestorable,
     }
 }
 

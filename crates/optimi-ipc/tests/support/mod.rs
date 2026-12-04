@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
 use optimi_domain::command::{
-    AbandonedTransaction, CommandOutcome, Consent, RecoveryStatus, Refusal, RestoreReport,
+    AbandonedTransaction, CommandOutcome, Consent, RecoveryReport, RecoveryStatus, Refusal,
+    RestoreAllConsent, RestoreAllItem, RestoreAllItemResult, RestoreAllItemStatus,
+    RestoreAllPreview, RestoreAllPreviewTransaction, RestoreAllReport, RestorePurpose,
 };
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
@@ -129,10 +131,47 @@ pub fn abandoned() -> AbandonedTransaction {
     }
 }
 
-pub fn restore_report() -> RestoreReport {
-    RestoreReport {
+pub fn recovery_report() -> RecoveryReport {
+    RecoveryReport {
         restored: vec![verified_change()],
         blocked: Vec::new(),
+    }
+}
+
+pub fn restore_all_preview(id: &str) -> RestoreAllPreview {
+    RestoreAllPreview {
+        id: PreviewId::parse(id).expect("preview id is valid"),
+        transactions: vec![RestoreAllPreviewTransaction {
+            transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
+            action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+            snapshot: Some(OperationSnapshot::Service { state: running() }),
+            observed: Observation::observed(OperationSnapshot::Service { state: target() }),
+            status: RestoreAllItemStatus::Ready,
+        }],
+    }
+}
+
+pub fn restore_all_consent(preview: &RestoreAllPreview) -> RestoreAllConsent {
+    RestoreAllConsent {
+        preview_id: preview.id.clone(),
+        transaction_ids: preview
+            .transactions
+            .iter()
+            .map(|transaction| transaction.transaction_id.clone())
+            .collect(),
+        purpose: RestorePurpose::UserRequested,
+    }
+}
+
+pub fn restore_all_report() -> RestoreAllReport {
+    RestoreAllReport {
+        items: vec![RestoreAllItem {
+            transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
+            action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+            result: RestoreAllItemResult::Restored(verified_change()),
+        }],
+        complete: true,
+        recovery: None,
     }
 }
 

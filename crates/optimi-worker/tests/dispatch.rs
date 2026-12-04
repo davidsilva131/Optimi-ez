@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use optimi_domain::command::{
-    AbandonedTransaction, CommandOutcome, Consent, RecoveryStatus, Refusal, RestoreReport,
+    AbandonedTransaction, CommandOutcome, Consent, RecoveryReport, RecoveryStatus, Refusal,
+    RestoreAllConsent, RestoreAllPreview, RestoreAllReport,
 };
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
@@ -71,8 +72,21 @@ impl WorkerCommands for RecordingCommands {
         CommandOutcome::Refused(Refusal::WriteInProgress)
     }
 
-    fn restore_all(&self) -> CommandOutcome<RestoreReport> {
-        self.record("restore_all");
+    fn recover_pending_transactions(&self) -> CommandOutcome<RecoveryReport> {
+        self.record("recover_pending_transactions");
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
+
+    fn preview_restore_all(&self) -> CommandOutcome<RestoreAllPreview> {
+        self.record("preview_restore_all");
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
+
+    fn restore_all_managed_changes(
+        &self,
+        _: &RestoreAllConsent,
+    ) -> CommandOutcome<RestoreAllReport> {
+        self.record("restore_all_managed_changes");
         CommandOutcome::Refused(Refusal::WriteInProgress)
     }
 
@@ -127,7 +141,7 @@ impl WorkerCommands for HugeReport {
         CommandOutcome::Refused(Refusal::WriteInProgress)
     }
 
-    fn restore_all(&self) -> CommandOutcome<RestoreReport> {
+    fn recover_pending_transactions(&self) -> CommandOutcome<RecoveryReport> {
         let restored = (0..self.restored)
             .map(|index| VerifiedChange {
                 transaction_id: TransactionId::parse(format!(
@@ -145,10 +159,21 @@ impl WorkerCommands for HugeReport {
                 },
             })
             .collect();
-        CommandOutcome::Completed(RestoreReport {
+        CommandOutcome::Completed(RecoveryReport {
             restored,
             blocked: Vec::new(),
         })
+    }
+
+    fn preview_restore_all(&self) -> CommandOutcome<RestoreAllPreview> {
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
+
+    fn restore_all_managed_changes(
+        &self,
+        _: &RestoreAllConsent,
+    ) -> CommandOutcome<RestoreAllReport> {
+        CommandOutcome::Refused(Refusal::WriteInProgress)
     }
 
     fn abandon(&self, _: &TransactionId, _: &str) -> CommandOutcome<AbandonedTransaction> {
@@ -299,7 +324,7 @@ fn malformed_json_is_rejected_before_dispatch() {
 fn an_unknown_field_is_rejected_before_dispatch() {
     let (commands, calls) = RecordingCommands::new();
     let frame = raw_frame(
-        r#"{"protocol_version":3,"request_id":3,"command":{"name":"preview","params":{"profile_id":"competitive","registry_path":"HKLM\\System"}}}"#,
+        r#"{"protocol_version":4,"request_id":3,"command":{"name":"preview","params":{"profile_id":"competitive","registry_path":"HKLM\\System"}}}"#,
     );
 
     let response = dispatch(&commands, &frame);
@@ -312,7 +337,7 @@ fn an_unknown_field_is_rejected_before_dispatch() {
 fn an_invalid_catalog_identifier_is_rejected_before_dispatch() {
     let (commands, calls) = RecordingCommands::new();
     let frame = raw_frame(
-        r#"{"protocol_version":3,"request_id":3,"command":{"name":"preview","params":{"profile_id":"../admin"}}}"#,
+        r#"{"protocol_version":4,"request_id":3,"command":{"name":"preview","params":{"profile_id":"../admin"}}}"#,
     );
 
     let response = dispatch(&commands, &frame);
@@ -337,7 +362,9 @@ fn every_approved_domain_command_reaches_exactly_its_handler() {
         }),
         Command::Apply(optimi_ipc::ApplyRequest {
             preview_id: preview_id.clone(),
-            consent: Consent { preview_id },
+            consent: Consent {
+                preview_id: preview_id.clone(),
+            },
         }),
         Command::Undo(optimi_ipc::UndoRequest {
             transaction_id: transaction_id.clone(),
@@ -346,7 +373,13 @@ fn every_approved_domain_command_reaches_exactly_its_handler() {
             transaction_id: transaction_id.clone(),
             confirmed_build: None,
         }),
-        Command::RestoreAll,
+        Command::PreviewRestoreAll,
+        Command::RecoverPendingTransactions,
+        Command::RestoreAllManagedChanges(optimi_domain::command::RestoreAllConsent {
+            preview_id: preview_id.clone(),
+            transaction_ids: vec![transaction_id.clone()],
+            purpose: optimi_domain::command::RestorePurpose::UserRequested,
+        }),
         Command::Abandon(optimi_ipc::AbandonRequest {
             transaction_id: transaction_id.clone(),
             service: "DiagTrack".to_owned(),
@@ -365,7 +398,9 @@ fn every_approved_domain_command_reaches_exactly_its_handler() {
             "apply",
             "undo",
             "restore_transaction",
-            "restore_all",
+            "preview_restore_all",
+            "recover_pending_transactions",
+            "restore_all_managed_changes",
             "abandon",
             "recovery_status",
             "clear_history"
@@ -377,7 +412,7 @@ fn every_approved_domain_command_reaches_exactly_its_handler() {
 fn an_oversized_response_is_rejected_instead_of_sending_an_empty_frame() {
     let commands = HugeReport::with_entries(600);
 
-    let response = dispatch(&commands, &frame(21, Command::RestoreAll));
+    let response = dispatch(&commands, &frame(21, Command::RecoverPendingTransactions));
     let response =
         decode_response(&response).expect("an oversized response is replaced by a rejection frame");
 

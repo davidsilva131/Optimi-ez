@@ -1,7 +1,8 @@
 use std::fmt;
 
 use optimi_domain::command::{
-    AbandonedTransaction, CommandOutcome, Consent, RecoveryStatus, Refusal, RestoreReport,
+    AbandonedTransaction, CommandOutcome, Consent, RecoveryReport, RecoveryStatus, Refusal,
+    RestoreAllConsent, RestoreAllPreview, RestoreAllReport, RestorePurpose,
 };
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
@@ -192,9 +193,56 @@ impl<T: WorkerTransport> WorkerClient<T> {
         }
     }
 
-    pub fn restore_all(&mut self) -> Result<CommandOutcome<RestoreReport>, WorkerError> {
-        match self.send(Command::RestoreAll)? {
-            ResponseBody::RestoreAll(outcome) => Ok(outcome),
+    pub fn preview_restore_all(
+        &mut self,
+    ) -> Result<CommandOutcome<RestoreAllPreview>, WorkerError> {
+        match self.send(Command::PreviewRestoreAll)? {
+            ResponseBody::RestoreAllPreview(outcome) => Ok(outcome),
+            _ => Err(self.unexpected_reply()),
+        }
+    }
+
+    pub fn restore_all_managed_changes(
+        &mut self,
+        consent: &RestoreAllConsent,
+    ) -> Result<CommandOutcome<RestoreAllReport>, WorkerError> {
+        match self.send(Command::RestoreAllManagedChanges(consent.clone()))? {
+            ResponseBody::RestoreAllManagedChanges(outcome) => Ok(outcome),
+            _ => Err(self.unexpected_reply()),
+        }
+    }
+
+    pub fn restore_all_managed_changes_reviewed(
+        &mut self,
+        reviewed: &RestoreAllPreview,
+    ) -> Result<CommandOutcome<RestoreAllReport>, WorkerError> {
+        let fresh = match self.preview_restore_all()? {
+            CommandOutcome::Completed(preview) => preview,
+            CommandOutcome::Refused(refusal) => return Err(WorkerError::PreviewRefused(refusal)),
+            _ => return Err(WorkerError::UnexpectedReply),
+        };
+        if !matches_restore_review(&fresh, reviewed) {
+            return Ok(CommandOutcome::Refused(Refusal::PreviewStateChanged {
+                preview_id: reviewed.id.to_string(),
+            }));
+        }
+        let consent = RestoreAllConsent {
+            preview_id: fresh.id.clone(),
+            transaction_ids: fresh
+                .transactions
+                .iter()
+                .map(|transaction| transaction.transaction_id.clone())
+                .collect(),
+            purpose: RestorePurpose::UserRequested,
+        };
+        self.restore_all_managed_changes(&consent)
+    }
+
+    pub fn recover_pending_transactions(
+        &mut self,
+    ) -> Result<CommandOutcome<RecoveryReport>, WorkerError> {
+        match self.send(Command::RecoverPendingTransactions)? {
+            ResponseBody::RecoverPendingTransactions(outcome) => Ok(outcome),
             _ => Err(self.unexpected_reply()),
         }
     }
@@ -281,6 +329,10 @@ impl<T: WorkerTransport> WorkerClient<T> {
         self.transport.close();
         self.started = false;
     }
+}
+
+fn matches_restore_review(fresh: &RestoreAllPreview, reviewed: &RestoreAllPreview) -> bool {
+    fresh.transactions == reviewed.transactions
 }
 
 fn matches_review(fresh: &Preview, reviewed: &Preview) -> bool {

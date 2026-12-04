@@ -9,7 +9,8 @@ use custom_profiles::{
 };
 use optimi_domain::catalog::{Catalog, CatalogOverview};
 use optimi_domain::command::{
-    AbandonedTransaction, ActionConsent, Consent, RecoveryStatus, Refusal, RestoreReport,
+    AbandonedTransaction, ActionConsent, Consent, RecoveryReport, RecoveryStatus, Refusal,
+    RestoreAllPreview, RestoreAllReport,
 };
 use optimi_domain::custom_profile::CustomProfileSummary;
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
@@ -232,8 +233,37 @@ fn abandon_transaction(
 }
 
 #[tauri::command]
-fn restore_all(state: State<'_, AppState>) -> UiOutcome<RestoreReport> {
-    lock(&state.session).restore_all()
+fn recover_pending_transactions(state: State<'_, AppState>) -> UiOutcome<RecoveryReport> {
+    lock(&state.session).recover_pending_transactions()
+}
+
+#[tauri::command]
+fn preview_restore_all(state: State<'_, AppState>) -> UiOutcome<RestoreAllPreview> {
+    lock(&state.session).preview_restore_all().into()
+}
+
+#[tauri::command]
+fn restore_all_managed_changes(
+    state: State<'_, AppState>,
+    preview_id: String,
+    transaction_ids: Vec<String>,
+) -> UiOutcome<RestoreAllReport> {
+    let preview_id = match PreviewId::parse(preview_id.as_str()) {
+        Ok(preview_id) => preview_id,
+        Err(_) => return UiOutcome::Refused(Refusal::InvalidPreviewId { value: preview_id }),
+    };
+    let mut parsed = Vec::with_capacity(transaction_ids.len());
+    for transaction_id in transaction_ids {
+        match TransactionId::parse(transaction_id.as_str()) {
+            Ok(transaction_id) => parsed.push(transaction_id),
+            Err(_) => {
+                return UiOutcome::Refused(Refusal::InvalidTransactionId {
+                    value: transaction_id,
+                });
+            }
+        }
+    }
+    lock(&state.session).restore_all_managed_changes(&preview_id, &parsed)
 }
 
 #[tauri::command]
@@ -276,7 +306,9 @@ pub fn run() {
             restore_transaction,
             restore_after_build_change,
             abandon_transaction,
-            restore_all,
+            recover_pending_transactions,
+            preview_restore_all,
+            restore_all_managed_changes,
             recovery_status,
             clear_history
         ]);

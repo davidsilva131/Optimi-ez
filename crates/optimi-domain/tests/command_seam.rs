@@ -8,8 +8,8 @@ use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::catalog::{Catalog, CatalogAction, Profile, ProfileKind};
 use optimi_domain::command::{
     AbandonConsent, AbandonedTransaction, BuildChangeConfirmation, CommandFailure, CommandOutcome,
-    Consent, DomainService, RecoveryStatus, Refusal, RegistryRestorePlan, RestoreDiff,
-    RestoreFieldDiff, RestoreFieldStatus, RestorePlan, RestoreReport, WriteBlocker,
+    Consent, DomainService, RecoveryReport, RecoveryStatus, Refusal, RegistryRestorePlan,
+    RestoreDiff, RestoreFieldDiff, RestoreFieldStatus, RestorePlan, WriteBlocker,
 };
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{
@@ -706,7 +706,7 @@ fn completed_status(outcome: CommandOutcome<RecoveryStatus>) -> RecoveryStatus {
     status
 }
 
-fn completed_report(outcome: CommandOutcome<RestoreReport>) -> RestoreReport {
+fn completed_report(outcome: CommandOutcome<RecoveryReport>) -> RecoveryReport {
     let CommandOutcome::Completed(report) = outcome else {
         panic!("expected a completed restore report, got {outcome:?}");
     };
@@ -1868,7 +1868,7 @@ fn apply_refuses_consent_for_a_different_preview() {
 }
 
 #[test]
-fn restore_all_restores_every_pending_transaction() {
+fn recover_pending_transactions_restores_every_pending_transaction() {
     let adapter = FakeSystemAdapter::new()
         .with_service(
             "DiagTrack",
@@ -1910,7 +1910,7 @@ fn restore_all_restores_every_pending_transaction() {
         ]),
     );
 
-    let report = completed_report(domain.restore_all());
+    let report = completed_report(domain.recover_pending_transactions());
 
     assert_eq!(report.restored.len(), 2);
     assert!(report.blocked.is_empty());
@@ -2051,7 +2051,7 @@ fn abandon_refuses_an_unknown_transaction() {
 }
 
 #[test]
-fn restore_all_reports_transactions_it_cannot_restore() {
+fn recover_pending_transactions_reports_transactions_it_cannot_restore() {
     let adapter = FakeSystemAdapter::new().with_service("SysMain", target_state());
     let journal = RecordingJournal::new(adapter.events());
     journal
@@ -2085,7 +2085,7 @@ fn restore_all_reports_transactions_it_cannot_restore() {
         ]),
     );
 
-    let report = completed_report(domain.restore_all());
+    let report = completed_report(domain.recover_pending_transactions());
 
     assert_eq!(report.restored.len(), 1);
     assert_eq!(report.restored[0].transaction_id.as_str(), "tx-2");
@@ -2421,7 +2421,7 @@ fn restore_journals_restoring_before_the_rewrite() {
 }
 
 #[test]
-fn restore_all_recovers_a_transaction_interrupted_after_restoring_was_journaled() {
+fn recover_pending_transactions_recovers_a_transaction_interrupted_after_restoring_was_journaled() {
     let adapter = FakeSystemAdapter::new().with_service("DiagTrack", target_state());
     let journal = RecordingJournal::new(adapter.events());
     journal
@@ -2436,7 +2436,7 @@ fn restore_all_recovers_a_transaction_interrupted_after_restoring_was_journaled(
         .expect("interrupted restore is journaled");
     let domain = fixture_domain(adapter.clone(), journal.clone());
 
-    let report = completed_report(domain.restore_all());
+    let report = completed_report(domain.recover_pending_transactions());
 
     assert_eq!(report.restored.len(), 1);
     assert_eq!(service_state_of(&report.restored[0]), running_automatic());
@@ -3092,7 +3092,7 @@ fn restore_refuses_a_journal_record_outside_the_catalog_without_writing() {
             .iter()
             .any(|event| event == "journal:update")
     );
-    let report = completed_report(domain.restore_all());
+    let report = completed_report(domain.recover_pending_transactions());
     assert!(report.restored.is_empty());
     assert_eq!(report.blocked.len(), 1);
     assert_eq!(adapter.write_count(), 0);
