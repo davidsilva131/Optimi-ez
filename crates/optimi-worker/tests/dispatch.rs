@@ -1,12 +1,14 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use optimi_domain::command::{
-    AbandonedTransaction, CommandOutcome, Consent, RecoveryReport, RecoveryStatus, Refusal,
-    RestoreAllConsent, RestoreAllPreview, RestoreAllReport,
+    AbandonedTransaction, ActionConsent, CommandOutcome, Consent, ProfileActionOutcome,
+    ProfileSwitchResult, RecoveryReport, RecoveryStatus, Refusal, RestoreAllConsent,
+    RestoreAllPreview, RestoreAllReport,
 };
-use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, ProfileRunId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{Preview, VerifiedChange};
+use optimi_domain::profile_run::{ProfileRun, ProfileSelectionSnapshot, ProfileStatus};
 use optimi_ipc::{
     AdmissionRefusal, Command, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, ResponseBody,
     decode_response, encode_request,
@@ -87,6 +89,31 @@ impl WorkerCommands for RecordingCommands {
         _: &RestoreAllConsent,
     ) -> CommandOutcome<RestoreAllReport> {
         self.record("restore_all_managed_changes");
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
+
+    fn begin_profile_run(&self, _: &ProfileSelectionSnapshot) -> CommandOutcome<ProfileRun> {
+        self.record("begin_profile_run");
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
+
+    fn profile_status(&self) -> CommandOutcome<ProfileStatus> {
+        self.record("profile_status");
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
+
+    fn apply_profile_action(
+        &self,
+        _: &ProfileRunId,
+        _: &PreviewId,
+        _: &ActionConsent,
+    ) -> CommandOutcome<ProfileActionOutcome> {
+        self.record("apply_profile_action");
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
+
+    fn complete_profile_switch(&self, _: &ProfileRunId) -> CommandOutcome<ProfileSwitchResult> {
+        self.record("complete_profile_switch");
         CommandOutcome::Refused(Refusal::WriteInProgress)
     }
 
@@ -173,6 +200,27 @@ impl WorkerCommands for HugeReport {
         &self,
         _: &RestoreAllConsent,
     ) -> CommandOutcome<RestoreAllReport> {
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
+
+    fn begin_profile_run(&self, _: &ProfileSelectionSnapshot) -> CommandOutcome<ProfileRun> {
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
+
+    fn profile_status(&self) -> CommandOutcome<ProfileStatus> {
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
+
+    fn apply_profile_action(
+        &self,
+        _: &ProfileRunId,
+        _: &PreviewId,
+        _: &ActionConsent,
+    ) -> CommandOutcome<ProfileActionOutcome> {
+        CommandOutcome::Refused(Refusal::WriteInProgress)
+    }
+
+    fn complete_profile_switch(&self, _: &ProfileRunId) -> CommandOutcome<ProfileSwitchResult> {
         CommandOutcome::Refused(Refusal::WriteInProgress)
     }
 
@@ -380,6 +428,23 @@ fn every_approved_domain_command_reaches_exactly_its_handler() {
             transaction_ids: vec![transaction_id.clone()],
             purpose: optimi_domain::command::RestorePurpose::UserRequested,
         }),
+        Command::BeginProfileRun(optimi_domain::profile_run::ProfileSelectionSnapshot {
+            profile_id: ProfileId::parse("competitive").expect("profile id is valid"),
+            catalog_version: "0.1".to_owned(),
+            action_ids: vec![ActionId::parse("diagtrack-privacy").expect("action id is valid")],
+        }),
+        Command::ProfileStatus,
+        Command::ApplyProfileAction(optimi_ipc::ApplyProfileActionRequest {
+            run_id: ProfileRunId::parse("run-1").expect("profile run id is valid"),
+            preview_id: preview_id.clone(),
+            consent: ActionConsent {
+                preview_id: preview_id.clone(),
+                action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+            },
+        }),
+        Command::CompleteProfileSwitch(optimi_ipc::ProfileRunRequest {
+            run_id: ProfileRunId::parse("run-1").expect("profile run id is valid"),
+        }),
         Command::Abandon(optimi_ipc::AbandonRequest {
             transaction_id: transaction_id.clone(),
             service: "DiagTrack".to_owned(),
@@ -401,6 +466,10 @@ fn every_approved_domain_command_reaches_exactly_its_handler() {
             "preview_restore_all",
             "recover_pending_transactions",
             "restore_all_managed_changes",
+            "begin_profile_run",
+            "profile_status",
+            "apply_profile_action",
+            "complete_profile_switch",
             "abandon",
             "recovery_status",
             "clear_history"

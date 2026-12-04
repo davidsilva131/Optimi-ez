@@ -1,12 +1,14 @@
 use std::io::{Read, Write};
 
 use optimi_domain::command::{
-    AbandonedTransaction, CommandOutcome, Consent, RecoveryReport, RecoveryStatus,
-    RestoreAllConsent, RestoreAllPreview, RestoreAllReport,
+    AbandonedTransaction, ActionConsent, CommandOutcome, Consent, ProfileActionOutcome,
+    ProfileSwitchResult, RecoveryReport, RecoveryStatus, RestoreAllConsent, RestoreAllPreview,
+    RestoreAllReport,
 };
-use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, ProfileRunId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{Preview, VerifiedChange};
+use optimi_domain::profile_run::{ProfileRun, ProfileSelectionSnapshot, ProfileStatus};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +43,10 @@ pub enum Command {
     PreviewRestoreAll,
     RecoverPendingTransactions,
     RestoreAllManagedChanges(RestoreAllConsent),
+    BeginProfileRun(ProfileSelectionSnapshot),
+    ProfileStatus,
+    ApplyProfileAction(ApplyProfileActionRequest),
+    CompleteProfileSwitch(ProfileRunRequest),
     Abandon(AbandonRequest),
     RecoveryStatus,
     ClearHistory,
@@ -81,6 +87,20 @@ pub struct RestoreTransactionRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ApplyProfileActionRequest {
+    pub run_id: ProfileRunId,
+    pub preview_id: PreviewId,
+    pub consent: ActionConsent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileRunRequest {
+    pub run_id: ProfileRunId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AbandonRequest {
     pub transaction_id: TransactionId,
     pub service: String,
@@ -104,6 +124,10 @@ pub enum ResponseBody {
     RestoreAllPreview(CommandOutcome<RestoreAllPreview>),
     RecoverPendingTransactions(CommandOutcome<RecoveryReport>),
     RestoreAllManagedChanges(CommandOutcome<RestoreAllReport>),
+    BeginProfileRun(Box<CommandOutcome<ProfileRun>>),
+    ProfileStatus(Box<CommandOutcome<ProfileStatus>>),
+    ApplyProfileAction(CommandOutcome<ProfileActionOutcome>),
+    CompleteProfileSwitch(CommandOutcome<ProfileSwitchResult>),
     Abandon(CommandOutcome<AbandonedTransaction>),
     RecoveryStatus(CommandOutcome<RecoveryStatus>),
     ClearHistory(CommandOutcome<ClearedHistory>),

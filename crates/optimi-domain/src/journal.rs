@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::io::Write;
@@ -14,7 +15,7 @@ use crate::model::{
     Observation, Operation, OperationSnapshot, ServiceSnapshot, ServiceState, WindowsIdentity,
     WindowsVersion,
 };
-use crate::profile_run::{ProfileRun, ProfileRunPhase};
+use crate::profile_run::{ProfileRun, ProfileRunOrigin, ProfileRunPhase};
 use crate::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 
 const RECORD_MAC_DOMAIN: &[u8] = b"optimi-journal-record-v1";
@@ -426,12 +427,19 @@ impl JournalStore for MemoryJournal {
 
     fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError> {
         let mut records = lock(&self.records);
+        let mut runs = lock(&self.profile_runs);
+        let protected = switch_sources_needing_history(&runs);
         let before = records.len();
-        records.retain(|record| !record.state.is_disposable_history());
+        records.retain(|record| {
+            !record.state.is_disposable_history() || record_is_protected(record, &protected)
+        });
         let retained = records.len();
         let removed = before - retained;
-        lock(&self.profile_runs)
-            .retain(|run| run.phase != ProfileRunPhase::Restored || is_referenced(run, &records));
+        runs.retain(|run| {
+            run.phase != ProfileRunPhase::Restored
+                || is_referenced(run, &records)
+                || protected.contains(&run.id)
+        });
         Ok(ClearedHistory { removed, retained })
     }
 }
@@ -715,17 +723,24 @@ impl JournalStore for FileJournal {
     fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError> {
         let _guard = lock(&self.lock);
         let (records, runs) = self.read()?;
+        let protected = switch_sources_needing_history(&runs);
         let run_count = runs.len();
         let before = records.len();
         let remaining: Vec<JournalRecord> = records
             .into_iter()
-            .filter(|record| !record.state.is_disposable_history())
+            .filter(|record| {
+                !record.state.is_disposable_history() || record_is_protected(record, &protected)
+            })
             .collect();
         let retained = remaining.len();
         let removed = before - retained;
         let retained_runs: Vec<ProfileRun> = runs
             .into_iter()
-            .filter(|run| run.phase != ProfileRunPhase::Restored || is_referenced(run, &remaining))
+            .filter(|run| {
+                run.phase != ProfileRunPhase::Restored
+                    || is_referenced(run, &remaining)
+                    || protected.contains(&run.id)
+            })
             .collect();
         if removed > 0 || retained_runs.len() != run_count {
             self.write(&remaining, &retained_runs)?;
@@ -767,6 +782,31 @@ fn open_exclusive(path: &Path) -> Result<File, JournalError> {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn switch_sources_needing_history(runs: &[ProfileRun]) -> HashSet<ProfileRunId> {
+    runs.iter()
+        .filter(|run| {
+            matches!(
+                run.phase,
+                ProfileRunPhase::RestoringPrevious
+                    | ProfileRunPhase::ApplyingTarget
+                    | ProfileRunPhase::Partial
+                    | ProfileRunPhase::RecoveryRequired
+            )
+        })
+        .filter_map(|run| match &run.origin {
+            ProfileRunOrigin::SwitchFrom { source_run_id } => Some(source_run_id.clone()),
+            ProfileRunOrigin::DirectApply => None,
+        })
+        .collect()
+}
+
+fn record_is_protected(record: &JournalRecord, protected: &HashSet<ProfileRunId>) -> bool {
+    record
+        .profile_run_id
+        .as_ref()
+        .is_some_and(|run_id| protected.contains(run_id))
 }
 
 fn is_referenced(run: &ProfileRun, records: &[JournalRecord]) -> bool {

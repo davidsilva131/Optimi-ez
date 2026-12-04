@@ -9,13 +9,14 @@ use custom_profiles::{
 };
 use optimi_domain::catalog::{Catalog, CatalogOverview};
 use optimi_domain::command::{
-    AbandonedTransaction, ActionConsent, Consent, RecoveryReport, RecoveryStatus, Refusal,
-    RestoreAllPreview, RestoreAllReport,
+    AbandonedTransaction, ActionConsent, Consent, ProfileActionOutcome, ProfileSwitchResult,
+    RecoveryReport, RecoveryStatus, Refusal, RestoreAllPreview, RestoreAllReport,
 };
 use optimi_domain::custom_profile::CustomProfileSummary;
-use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, ProfileRunId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, ReadOnlyJournal};
 use optimi_domain::model::{Preview, VerifiedChange};
+use optimi_domain::profile_run::{ProfileRun, ProfileSelectionSnapshot, ProfileStatus};
 use optimi_ipc::client::WorkerClient;
 use optimi_ipc::pipe::{PipeSpec, PipeTransport};
 use optimi_windows::WindowsSystemAdapter;
@@ -267,6 +268,111 @@ fn restore_all_managed_changes(
 }
 
 #[tauri::command]
+fn begin_profile_run(state: State<'_, AppState>, preview_id: String) -> UiOutcome<ProfileRun> {
+    match PreviewId::parse(preview_id.as_str()) {
+        Ok(preview_id) => lock(&state.session).begin_profile_run(&preview_id),
+        Err(_) => UiOutcome::Refused(Refusal::InvalidPreviewId { value: preview_id }),
+    }
+}
+
+#[tauri::command]
+fn profile_status(state: State<'_, AppState>) -> UiOutcome<ProfileStatus> {
+    lock(&state.session).profile_status().into()
+}
+
+#[tauri::command]
+fn begin_profile_switch(
+    state: State<'_, AppState>,
+    profile_id: String,
+    preview_id: String,
+    transaction_ids: Vec<String>,
+) -> UiOutcome<RestoreAllReport> {
+    let profile_id = match ProfileId::parse(profile_id.as_str()) {
+        Ok(profile_id) => profile_id,
+        Err(_) => return UiOutcome::Refused(Refusal::UnknownProfile { profile_id }),
+    };
+    let action_ids = match resolve_profile(&state.catalog, &state.custom_profiles, &profile_id) {
+        Some(ProfileSelection::BuiltIn) => state
+            .catalog
+            .profile(&profile_id)
+            .map(|profile| profile.action_ids.clone())
+            .unwrap_or_default(),
+        Some(ProfileSelection::Custom(action_ids)) => action_ids,
+        None => {
+            return UiOutcome::Refused(Refusal::UnknownProfile {
+                profile_id: profile_id.to_string(),
+            });
+        }
+    };
+    let selection = ProfileSelectionSnapshot {
+        profile_id,
+        catalog_version: state.catalog.version.clone(),
+        action_ids,
+    };
+    let preview_id = match PreviewId::parse(preview_id.as_str()) {
+        Ok(preview_id) => preview_id,
+        Err(_) => return UiOutcome::Refused(Refusal::InvalidPreviewId { value: preview_id }),
+    };
+    let mut parsed = Vec::with_capacity(transaction_ids.len());
+    for transaction_id in transaction_ids {
+        match TransactionId::parse(transaction_id.as_str()) {
+            Ok(transaction_id) => parsed.push(transaction_id),
+            Err(_) => {
+                return UiOutcome::Refused(Refusal::InvalidTransactionId {
+                    value: transaction_id,
+                });
+            }
+        }
+    }
+    lock(&state.session).begin_profile_switch(&preview_id, &parsed, &selection)
+}
+
+#[tauri::command]
+fn apply_profile_action(
+    state: State<'_, AppState>,
+    run_id: String,
+    preview_id: String,
+    action_id: String,
+    consent_preview_id: String,
+) -> UiOutcome<ProfileActionOutcome> {
+    let run_id = match ProfileRunId::parse(run_id.as_str()) {
+        Ok(run_id) => run_id,
+        Err(_) => return UiOutcome::Refused(Refusal::UnknownProfileRun { run_id }),
+    };
+    let preview_id = match PreviewId::parse(preview_id.as_str()) {
+        Ok(preview_id) => preview_id,
+        Err(_) => return UiOutcome::Refused(Refusal::InvalidPreviewId { value: preview_id }),
+    };
+    let action_id = match ActionId::parse(action_id.as_str()) {
+        Ok(action_id) => action_id,
+        Err(_) => return UiOutcome::Refused(Refusal::InvalidActionId { value: action_id }),
+    };
+    let consent = match PreviewId::parse(consent_preview_id.as_str()) {
+        Ok(consent_id) => ActionConsent {
+            preview_id: consent_id,
+            action_id,
+        },
+        Err(_) => {
+            return UiOutcome::Refused(Refusal::InvalidPreviewId {
+                value: consent_preview_id,
+            });
+        }
+    };
+    lock(&state.session).apply_profile_action(&run_id, &preview_id, &consent)
+}
+
+#[tauri::command]
+fn complete_profile_switch(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> UiOutcome<ProfileSwitchResult> {
+    match ProfileRunId::parse(run_id.as_str()) {
+        Ok(run_id) => lock(&state.session).complete_profile_switch(&run_id),
+        Err(_) => UiOutcome::Refused(Refusal::UnknownProfileRun { run_id }),
+    }
+}
+
+#[tauri::command]
 fn recovery_status(state: State<'_, AppState>) -> UiOutcome<RecoveryStatus> {
     lock(&state.session).recovery_status().into()
 }
@@ -309,6 +415,11 @@ pub fn run() {
             recover_pending_transactions,
             preview_restore_all,
             restore_all_managed_changes,
+            begin_profile_run,
+            profile_status,
+            begin_profile_switch,
+            apply_profile_action,
+            complete_profile_switch,
             recovery_status,
             clear_history
         ]);

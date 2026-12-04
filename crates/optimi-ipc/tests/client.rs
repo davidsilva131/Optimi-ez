@@ -2,12 +2,15 @@ mod support;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use optimi_domain::command::CommandOutcome;
-use optimi_domain::id::{ActionId, PreviewId, TransactionId};
+use optimi_domain::command::{
+    ActionConsent, CommandOutcome, ProfileActionOutcome, RestoreAllConsent, RestorePurpose,
+};
+use optimi_domain::id::{ActionId, PreviewId, ProfileRunId, TransactionId};
 use optimi_ipc::client::{TransportError, WorkerClient, WorkerError, WorkerTransport};
 use optimi_ipc::{
-    AbandonRequest, ApplyRequest, Command, PROTOCOL_VERSION, PreviewActionRequest, PreviewRequest,
-    ResponseBody, RestoreTransactionRequest, UndoRequest,
+    AbandonRequest, ApplyProfileActionRequest, ApplyRequest, Command, PROTOCOL_VERSION,
+    PreviewActionRequest, PreviewRequest, ProfileRunRequest, ResponseBody,
+    RestoreTransactionRequest, UndoRequest,
 };
 
 #[derive(Default)]
@@ -698,4 +701,144 @@ fn pending_recovery_uses_its_own_command_and_report() {
 
     assert_eq!(outcome, CommandOutcome::Completed(report));
     assert_eq!(log.commands(), vec![Command::RecoverPendingTransactions]);
+}
+
+#[test]
+fn a_switch_reviews_a_fresh_restore_preview_and_sends_the_switch_purpose() {
+    let reviewed = support::restore_all_preview("preview-1");
+    let mut fresh = reviewed.clone();
+    fresh.id = PreviewId::parse("preview-9").expect("preview id is valid");
+    let report = support::restore_all_report();
+    let transport = FakeTransport::new(Ok(()))
+        .with_reply(support::response_frame(
+            ResponseBody::RestoreAllPreview(CommandOutcome::Completed(fresh.clone())),
+            1,
+        ))
+        .with_reply(support::response_frame(
+            ResponseBody::RestoreAllManagedChanges(CommandOutcome::Completed(report.clone())),
+            2,
+        ));
+    let log = transport.log.clone();
+    let mut client = WorkerClient::new(transport);
+    let selection = support::selection(&["diagtrack-privacy"]);
+
+    let outcome = client
+        .restore_all_managed_changes_for_switch(&reviewed, &selection)
+        .expect("the switch replies");
+
+    assert_eq!(outcome, CommandOutcome::Completed(report));
+    assert_eq!(
+        log.commands(),
+        vec![
+            Command::PreviewRestoreAll,
+            Command::RestoreAllManagedChanges(RestoreAllConsent {
+                preview_id: fresh.id,
+                transaction_ids: vec![
+                    TransactionId::parse("tx-1").expect("transaction id is valid")
+                ],
+                purpose: RestorePurpose::SwitchTo(selection),
+            }),
+        ]
+    );
+}
+
+#[test]
+fn a_profile_action_reviews_the_action_and_carries_the_target_run() {
+    let reviewed = support::preview("preview-1");
+    let action_id = ActionId::parse("diagtrack-privacy").expect("action id is valid");
+    let fresh = support::preview("preview-9");
+    let fresh_id = fresh.id.clone();
+    let run_id = ProfileRunId::parse("run-2").expect("profile run id is valid");
+    let outcome = ProfileActionOutcome::Verified(support::verified_change());
+    let transport = FakeTransport::new(Ok(()))
+        .with_reply(support::response_frame(
+            ResponseBody::Preview(CommandOutcome::Completed(fresh)),
+            1,
+        ))
+        .with_reply(support::response_frame(
+            ResponseBody::ApplyProfileAction(CommandOutcome::Completed(outcome.clone())),
+            2,
+        ));
+    let log = transport.log.clone();
+    let mut client = WorkerClient::new(transport);
+
+    let applied = client
+        .apply_profile_action_reviewed(&reviewed, &run_id, &action_id)
+        .expect("the run scoped action replies");
+
+    assert_eq!(applied, CommandOutcome::Completed(outcome));
+    assert_eq!(
+        log.commands(),
+        vec![
+            Command::PreviewAction(PreviewActionRequest {
+                profile_id: support::profile_id(),
+                action_id: action_id.clone(),
+            }),
+            Command::ApplyProfileAction(ApplyProfileActionRequest {
+                run_id: run_id.clone(),
+                preview_id: fresh_id.clone(),
+                consent: ActionConsent {
+                    preview_id: fresh_id,
+                    action_id,
+                },
+            }),
+        ]
+    );
+}
+
+#[test]
+fn profile_status_and_switch_completion_use_their_own_commands() {
+    let status = support::profile_status();
+    let result = support::switch_result();
+    let run_id = ProfileRunId::parse("run-2").expect("profile run id is valid");
+    let transport = FakeTransport::new(Ok(()))
+        .with_reply(support::response_frame(
+            ResponseBody::ProfileStatus(Box::new(CommandOutcome::Completed(status.clone()))),
+            1,
+        ))
+        .with_reply(support::response_frame(
+            ResponseBody::CompleteProfileSwitch(CommandOutcome::Completed(result.clone())),
+            2,
+        ));
+    let log = transport.log.clone();
+    let mut client = WorkerClient::new(transport);
+
+    assert_eq!(
+        client.profile_status().expect("profile status replies"),
+        CommandOutcome::Completed(status)
+    );
+    assert_eq!(
+        client
+            .complete_profile_switch(&run_id)
+            .expect("switch completion replies"),
+        CommandOutcome::Completed(result)
+    );
+    assert_eq!(
+        log.commands(),
+        vec![
+            Command::ProfileStatus,
+            Command::CompleteProfileSwitch(ProfileRunRequest {
+                run_id: run_id.clone()
+            }),
+        ]
+    );
+}
+
+#[test]
+fn starting_a_profile_run_sends_the_exact_catalog_selection() {
+    let run = support::profile_run();
+    let selection = support::selection(&["diagtrack-privacy"]);
+    let transport = FakeTransport::new(Ok(())).with_reply(support::response_frame(
+        ResponseBody::BeginProfileRun(Box::new(CommandOutcome::Completed(run.clone()))),
+        1,
+    ));
+    let log = transport.log.clone();
+    let mut client = WorkerClient::new(transport);
+
+    let outcome = client
+        .begin_profile_run(&selection)
+        .expect("the run start replies");
+
+    assert_eq!(outcome, CommandOutcome::Completed(run));
+    assert_eq!(log.commands(), vec![Command::BeginProfileRun(selection)]);
 }

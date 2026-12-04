@@ -1,6 +1,7 @@
 use optimi_domain::catalog::Catalog;
 use optimi_domain::command::{
-    Refusal, RestoreAllConsent, RestoreAllItem, RestoreAllItemResult, RestoreAllItemStatus,
+    ProfileSwitchActionOutcome, ProfileSwitchBlocker, ProfileSwitchResult, Refusal,
+    RestoreAllConsent, RestoreAllItem, RestoreAllItemResult, RestoreAllItemStatus,
     RestoreAllPreview, RestoreAllPreviewTransaction, RestoreAllReport, RestoreDiff,
     RestoreFieldDiff, RestoreFieldStatus, RestorePlan, RestorePurpose,
 };
@@ -12,7 +13,7 @@ use optimi_domain::model::{
     WindowsProductType, WindowsVersion,
 };
 use optimi_domain::profile_run::{
-    ProfileRun, ProfileRunOrigin, ProfileRunPhase, ProfileSelectionSnapshot,
+    ActionRunResult, ProfileRun, ProfileRunOrigin, ProfileRunPhase, ProfileSelectionSnapshot,
 };
 use serde_json::json;
 
@@ -437,6 +438,7 @@ fn restore_all_report_serializes_each_action_outcome() {
         ],
         complete: false,
         recovery: None,
+        switch: None,
     };
 
     assert_eq!(
@@ -470,6 +472,47 @@ fn restore_all_report_serializes_each_action_outcome() {
             ],
             "complete": false,
             "recovery": null
+        })
+    );
+}
+
+#[test]
+fn a_profile_switch_result_serializes_its_phase_blocker_and_actions() {
+    let result = ProfileSwitchResult {
+        run_id: ProfileRunId::parse("run-2").expect("profile run id is valid"),
+        source_run_id: Some(ProfileRunId::parse("run-1").expect("profile run id is valid")),
+        phase: ProfileRunPhase::Partial,
+        complete: false,
+        blocker: Some(ProfileSwitchBlocker::TargetActionFailed {
+            action_id: ActionId::parse("spooler-no-printers").expect("action id is valid"),
+            result: ActionRunResult::NotApplied,
+        }),
+        actions: vec![ProfileSwitchActionOutcome {
+            action_id: ActionId::parse("spooler-no-printers").expect("action id is valid"),
+            result: Some(ActionRunResult::NotApplied),
+            transaction_id: None,
+        }],
+    };
+
+    assert_eq!(
+        serde_json::to_value(&result).expect("switch result serializes"),
+        json!({
+            "run_id": "run-2",
+            "source_run_id": "run-1",
+            "phase": "partial",
+            "complete": false,
+            "blocker": {
+                "kind": "target_action_failed",
+                "action_id": "spooler-no-printers",
+                "result": "not_applied"
+            },
+            "actions": [
+                {
+                    "action_id": "spooler-no-printers",
+                    "result": "not_applied",
+                    "transaction_id": null
+                }
+            ]
         })
     );
 }

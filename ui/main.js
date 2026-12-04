@@ -25,6 +25,12 @@
     customStatus: null,
     preview: null,
     recovery: null,
+    machine: null,
+    switchPreview: null,
+    switchTargetId: null,
+    switchReport: null,
+    switchResult: null,
+    restoreAllMode: false,
     lastChange: null,
     buildChange: null,
     lastAbandon: null,
@@ -33,6 +39,7 @@
     undoInFlight: false,
     restoreInFlight: false,
     clearInFlight: false,
+    switchInFlight: false,
     status: { key: "status.loading", params: {} }
   };
 
@@ -65,7 +72,14 @@
     recoveryWrites: document.getElementById("recovery-writes"),
     recoveryRestorable: document.getElementById("recovery-restorable"),
     recoveryBlocker: document.getElementById("recovery-blocker"),
-    clearHistory: document.getElementById("clear-history")
+    clearHistory: document.getElementById("clear-history"),
+    profileRunStatus: document.getElementById("profile-run-status"),
+    profileRunActions: document.getElementById("profile-run-actions"),
+    profileRunContinue: document.getElementById("profile-run-continue"),
+    profileRunRestoreAll: document.getElementById("profile-run-restore-all"),
+    switchPreview: document.getElementById("switch-preview"),
+    switchCommit: document.getElementById("switch-commit"),
+    switchStatus: document.getElementById("switch-status")
   };
 
   function t(key, params = {}) {
@@ -140,8 +154,51 @@
     return false;
   }
 
+  function switchInfo() {
+    return state.machine && state.machine.switch ? state.machine.switch : null;
+  }
+
+  function restoringPrevious() {
+    const info = switchInfo();
+    return Boolean(info && info.target_run.phase === "restoring_previous");
+  }
+
+  function switchRunId() {
+    const info = switchInfo();
+    if (info) {
+      return info.target_run.id;
+    }
+    return state.switchReport && state.switchReport.switch
+      ? state.switchReport.switch.target_run_id
+      : null;
+  }
+
+  function directRunId() {
+    const run = state.machine && state.machine.run;
+    return run && state.preview && run.profile_id === state.preview.profile_id
+      ? run.id
+      : null;
+  }
+
+  function switchTargetProfileId() {
+    const info = switchInfo();
+    if (info) {
+      return info.target_run.profile_id;
+    }
+    return state.switchTargetId;
+  }
+
+  function legacyChangeCount() {
+    return state.machine && state.machine.legacy_managed_changes
+      ? state.machine.legacy_managed_changes.length
+      : 0;
+  }
+
   function writesAllowed() {
     if (!state.preview || !state.recovery) {
+      return false;
+    }
+    if (restoringPrevious() || legacyChangeCount() > 0) {
       return false;
     }
     return state.recovery.writes_permitted && state.recovery.pending_transactions.length === 0;
@@ -158,7 +215,8 @@
       state.applyInFlight ||
       state.undoInFlight ||
       state.restoreInFlight ||
-      state.clearInFlight
+      state.clearInFlight ||
+      state.switchInFlight
     );
   }
 
@@ -400,6 +458,17 @@
     if (refusal.reason === "windows_build_changed") {
       return buildChangeText(refusal.plan);
     }
+    if (refusal.reason === "restore_preview_not_current") {
+      return t("status.restorePreviewNotCurrent", { previewId: refusal.preview_id });
+    }
+    if (refusal.reason === "restore_all_consent_mismatch") {
+      return t("status.restoreAllConsentMismatch");
+    }
+    if (refusal.reason === "pending_recovery_blocks_managed_restore") {
+      return t("status.pendingRecoveryBlocksManagedRestore", {
+        pending: (refusal.pending || []).join(", ")
+      });
+    }
     if (refusal.reason === "pending_recovery_blocks_restore") {
       return t("status.pendingRecoveryBlocksRestore", {
         transactionId: refusal.transaction_id,
@@ -424,7 +493,168 @@
     if (refusal.reason === "abandon_consent_mismatch") {
       return t("status.abandonConsentMismatch");
     }
+    if (refusal.reason === "no_active_profile_run") {
+      return t("status.noActiveProfileRun");
+    }
+    if (refusal.reason === "profile_switch_in_progress") {
+      return t("status.profileSwitchInProgress", { runId: refusal.run_id });
+    }
+    if (refusal.reason === "not_a_profile_switch") {
+      return t("status.notAProfileSwitch", { runId: refusal.run_id });
+    }
+    if (refusal.reason === "profile_run_blocks_apply") {
+      return t("status.profileRunBlocksApply", {
+        runId: refusal.run_id,
+        phase: t("phase." + refusal.phase)
+      });
+    }
+    if (refusal.reason === "profile_run_resolved") {
+      return t("status.profileRunResolved", { runId: refusal.run_id });
+    }
+    if (refusal.reason === "unknown_profile_run") {
+      return t("status.unknownProfileRun", { runId: refusal.run_id });
+    }
+    if (refusal.reason === "action_not_in_profile_run") {
+      return t("status.actionNotInProfileRun", {
+        runId: refusal.run_id,
+        actionId: refusal.action_id
+      });
+    }
+    if (refusal.reason === "profile_action_resolved") {
+      return t("status.profileActionResolved", {
+        actionId: refusal.action_id,
+        result: t("run_result." + refusal.result)
+      });
+    }
+    if (refusal.reason === "preview_not_for_profile_run") {
+      return t("status.previewNotForProfileRun", {
+        previewId: refusal.preview_id,
+        runId: refusal.run_id
+      });
+    }
+    if (refusal.reason === "profile_state_blocked") {
+      return t("status.profileStateBlocked", {
+        detail: profileBlockerText(refusal.blocker)
+      });
+    }
+    if (refusal.reason === "invalid_profile_selection") {
+      return t("status.invalidProfileSelection", { detail: refusal.detail });
+    }
     return t("status.error", { detail: refusal.reason });
+  }
+
+  function profileBlockerText(blocker) {
+    if (!blocker) {
+      return t("value.unavailable");
+    }
+    if (blocker.kind === "legacy_managed_changes") {
+      return t("blocker.legacyManagedChanges", {
+        transactions: (blocker.transaction_ids || []).join(", ")
+      });
+    }
+    if (blocker.kind === "multiple_profile_runs") {
+      return t("blocker.multipleProfileRuns", {
+        runs: (blocker.run_ids || []).join(", ")
+      });
+    }
+    if (blocker.kind === "recovery_required") {
+      return t("blocker.recoveryRequired", {
+        runId: blocker.run_id,
+        transactions: (blocker.transaction_ids || []).join(", ")
+      });
+    }
+    if (blocker.kind === "missing_transaction") {
+      return t("blocker.missingTransaction", {
+        runId: blocker.run_id,
+        transactionId: blocker.transaction_id
+      });
+    }
+    if (blocker.kind === "unlinked_transaction") {
+      return t("blocker.unlinkedTransaction", {
+        runId: blocker.run_id,
+        transactionId: blocker.transaction_id
+      });
+    }
+    if (blocker.kind === "action_mismatch") {
+      return t("blocker.actionMismatch", {
+        runId: blocker.run_id,
+        transactionId: blocker.transaction_id,
+        actionId: blocker.action_id
+      });
+    }
+    if (blocker.kind === "unknown_catalog_action") {
+      return t("blocker.unknownCatalogAction", {
+        runId: blocker.run_id,
+        actionId: blocker.action_id
+      });
+    }
+    if (blocker.kind === "unknown_run") {
+      return t("blocker.unknownRun", { runId: blocker.run_id });
+    }
+    if (blocker.kind === "journal_untrusted") {
+      return t("blocker.journalUntrusted");
+    }
+    return t("blocker.unknown", { kind: blocker.kind });
+  }
+
+  function switchBlockerText(blocker) {
+    if (!blocker) {
+      return "";
+    }
+    if (blocker.kind === "source_restoration_incomplete") {
+      return t("switch.blocker.sourceIncomplete", {
+        transactions: (blocker.transaction_ids || []).join(", ")
+      });
+    }
+    if (blocker.kind === "source_restoration_unverified") {
+      return t("switch.blocker.sourceUnverified", {
+        transactionId: blocker.transaction_id
+      });
+    }
+    if (blocker.kind === "source_action_unlinked") {
+      return t("switch.blocker.sourceUnlinked", {
+        actionId: actionName(blocker.action_id)
+      });
+    }
+    if (blocker.kind === "unknown_source_run") {
+      return t("switch.blocker.unknownSource", { runId: blocker.run_id });
+    }
+    if (blocker.kind === "target_actions_pending") {
+      return t("switch.blocker.targetPending", {
+        actions: (blocker.action_ids || []).map(actionName).join(", ")
+      });
+    }
+    if (blocker.kind === "target_action_failed") {
+      return t("switch.blocker.targetFailed", {
+        actionId: actionName(blocker.action_id),
+        result: t("run_result." + blocker.result)
+      });
+    }
+    if (blocker.kind === "target_action_unverified") {
+      return t("switch.blocker.targetUnverified", {
+        actionId: actionName(blocker.action_id)
+      });
+    }
+    if (blocker.kind === "target_state_changed") {
+      return t("switch.blocker.targetChanged", {
+        actionId: actionName(blocker.action_id)
+      });
+    }
+    if (blocker.kind === "target_state_unavailable") {
+      return t("switch.blocker.targetUnavailable", {
+        actionId: actionName(blocker.action_id)
+      });
+    }
+    return t("blocker.unknown", { kind: blocker.kind });
+  }
+
+  function runPhaseText(phase) {
+    return t("phase." + phase);
+  }
+
+  function runResultText(result, actionId) {
+    const label = actionId ? actionName(actionId) : "";
+    return t("run_result." + (result || "pending"), { actionId: label });
   }
 
   function appendFact(list, term, value) {
@@ -642,6 +872,129 @@
     (overview.guides || []).forEach((guide) => elements.guideList.append(renderGuide(guide)));
   }
 
+  function renderProfileRun() {
+    const machine = state.machine;
+    const info = switchInfo();
+    elements.profileRunActions.replaceChildren();
+    if (!machine) {
+      elements.profileRunStatus.textContent = t("profileRun.unavailable");
+    } else if (info) {
+      elements.profileRunStatus.textContent = t("profileRun.switchStatus", {
+        source: profileName(info.source_run.profile_id),
+        target: profileName(info.target_run.profile_id),
+        phase: runPhaseText(info.target_run.phase),
+        sourcePending: (info.source_pending || []).join(", ") || t("recovery.none"),
+        targetPending: (info.target_pending || []).length
+      });
+      info.target_run.actions.forEach((action) => {
+        const row = document.createElement("div");
+        row.className = "run-action";
+        row.textContent =
+          actionName(action.action_id) + ": " + runResultText(action.result);
+        elements.profileRunActions.append(row);
+      });
+    } else if (machine.run) {
+      elements.profileRunStatus.textContent = t("profileRun.runStatus", {
+        profile: profileName(machine.run.profile_id),
+        phase: runPhaseText(machine.run.phase)
+      });
+      machine.run.actions.forEach((action) => {
+        const row = document.createElement("div");
+        row.className = "run-action";
+        row.textContent =
+          actionName(action.action_id) + ": " + runResultText(action.result);
+        elements.profileRunActions.append(row);
+      });
+    } else if (legacyChangeCount() > 0) {
+      elements.profileRunStatus.textContent = t("profileRun.legacyChanges", {
+        count: legacyChangeCount()
+      });
+    } else {
+      elements.profileRunStatus.textContent = t("profileRun.none");
+    }
+
+    const runPending =
+      machine &&
+      machine.run &&
+      ["applying", "partial", "applying_target", "recovery_required", "restoring_previous"].includes(
+        machine.run.phase
+      );
+    const unresolved = Boolean(
+      info || runPending || (state.switchResult && !state.switchResult.complete)
+    );
+    elements.profileRunContinue.hidden = !unresolved;
+    elements.profileRunContinue.disabled = busy() || !unresolved;
+    elements.profileRunContinue.textContent = t(
+      info && info.target_run.phase === "restoring_previous"
+        ? "profileRun.continueSwitch"
+        : "profileRun.continueRun"
+    );
+    const managedCount = machine
+      ? (machine.managed_transactions || []).length + legacyChangeCount()
+      : 0;
+    elements.profileRunRestoreAll.hidden = managedCount === 0;
+    elements.profileRunRestoreAll.disabled = busy() || managedCount === 0;
+    renderSwitchPreview();
+  }
+
+  function restorePreviewStatusText(status) {
+    return t("restorePreview.status." + status);
+  }
+
+  function renderSwitchPreview() {
+    const preview = state.switchPreview;
+    elements.switchPreview.replaceChildren();
+    if (!preview) {
+      elements.switchCommit.hidden = true;
+      elements.switchCommit.disabled = true;
+      elements.switchStatus.textContent = "";
+      return;
+    }
+    preview.transactions.forEach((transaction) => {
+      const row = document.createElement("div");
+      row.className = "restore-row";
+      const label = document.createElement("span");
+      label.textContent =
+        actionName(transaction.action_id) +
+        " (" +
+        transaction.transaction_id +
+        "): " +
+        restorePreviewStatusText(transaction.status);
+      const observed = document.createElement("span");
+      observed.className = "text-detail text-muted";
+      observed.textContent = t("restorePreview.observed", {
+        state: observationText(transaction.observed, operationSnapshotText)
+      });
+      row.append(label, observed);
+      elements.switchPreview.append(row);
+    });
+    elements.switchCommit.hidden = false;
+    elements.switchCommit.disabled = busy();
+    const target = switchTargetProfileId();
+    if (state.restoreAllMode) {
+      elements.switchCommit.textContent = t("switch.restoreAllCommit", {
+        count: preview.transactions.length
+      });
+      elements.switchStatus.textContent = t("switch.restoreAllReview", {
+        count: preview.transactions.length
+      });
+      return;
+    }
+    const finishing = preview.transactions.length === 0;
+    elements.switchCommit.textContent = finishing
+      ? t("switch.finishTransition", { profile: profileName(target || "") })
+      : t("switch.commit", {
+          count: preview.transactions.length,
+          profile: profileName(target || "")
+        });
+    elements.switchStatus.textContent = finishing
+      ? t("switch.finishReview", { profile: profileName(target || "") })
+      : t("switch.review", {
+          profile: profileName(target || ""),
+          count: preview.transactions.length
+        });
+  }
+
   function renderPreview() {
     const preview = state.preview;
     state.actionButtons = [];
@@ -780,11 +1133,44 @@
   }
 
   function selectProfile(profileId) {
-    if (busy() || profileId === state.profileId) {
+    if (busy()) {
+      return;
+    }
+    const info = switchInfo();
+    if (info && info.target_run.profile_id !== profileId) {
+      setStatus("status.switchIncompleteBlocksProfile", {
+        profileId: profileName(info.target_run.profile_id)
+      });
+      return;
+    }
+    if (info) {
+      if (profileId !== state.profileId) {
+        state.profileId = profileId;
+        state.preview = null;
+        renderProfileSelector();
+        renderPreview();
+        loadPreview();
+      }
+      return;
+    }
+    const active = state.machine && state.machine.run;
+    const ownsChanges =
+      state.machine && (state.machine.managed_transactions || []).length > 0;
+    if (active && ownsChanges && active.profile_id !== profileId) {
+      requestSwitch(profileId);
+      return;
+    }
+    if (!active && legacyChangeCount() > 0 && profileId !== state.profileId) {
+      setStatus("status.legacyChangesBlockProfile", { profileId: profileName(profileId) });
+      return;
+    }
+    if (profileId === state.profileId) {
       return;
     }
     state.profileId = profileId;
     state.preview = null;
+    state.switchPreview = null;
+    state.switchTargetId = null;
     renderProfileSelector();
     renderPreview();
     loadPreview();
@@ -938,9 +1324,276 @@
     renderCustomProfileList();
     renderCustomProfileStatus();
     renderPreview();
+    renderProfileRun();
     renderChange();
     renderRecovery();
     renderStatus();
+  }
+
+  async function loadProfileStatus() {
+    if (!invoke) {
+      return;
+    }
+    try {
+      const outcome = await invoke("profile_status");
+      state.machine =
+        outcome.outcome === "completed" || outcome.outcome === "recovery_required"
+          ? outcome.payload
+          : null;
+    } catch (error) {
+      state.machine = null;
+    }
+    renderProfileRun();
+    renderApplyAvailability();
+  }
+
+  async function requestSwitch(profileId) {
+    if (!invoke || busy()) {
+      return;
+    }
+    state.switchInFlight = true;
+    state.switchTargetId = profileId;
+    state.profileId = profileId;
+    state.preview = null;
+    state.switchPreview = null;
+    state.switchReport = null;
+    state.switchResult = null;
+    state.restoreAllMode = false;
+    renderProfileSelector();
+    renderPreview();
+    renderProfileRun();
+    try {
+      const outcome = await invoke("preview_restore_all");
+      if (outcome.outcome === "completed") {
+        state.switchPreview = outcome.payload;
+        setStatus("status.switchReview", {
+          count: outcome.payload.transactions.length,
+          profile: profileName(profileId)
+        });
+      } else if (outcome.outcome === "refused") {
+        showRefusal(outcome.payload);
+      } else if (outcome.outcome === "failed") {
+        setStatus("status.commandFailed", { detail: failureText(outcome.payload) });
+      } else if (!showWorkerOutcome(outcome)) {
+        setStatus("status.unexpectedOutcome", { detail: outcome.outcome });
+      }
+    } catch (error) {
+      setStatus("status.error", { detail: String(error) });
+    } finally {
+      state.switchInFlight = false;
+      renderProfileRun();
+      renderApplyAvailability();
+    }
+  }
+
+  async function requestRestoreAll() {
+    if (!invoke || busy()) {
+      return;
+    }
+    state.switchInFlight = true;
+    state.restoreAllMode = true;
+    state.switchTargetId = null;
+    state.switchPreview = null;
+    renderProfileRun();
+    try {
+      const outcome = await invoke("preview_restore_all");
+      if (outcome.outcome === "completed") {
+        state.switchPreview = outcome.payload;
+        if (outcome.payload.transactions.length === 0) {
+          setStatus("status.restoreAllNone");
+        } else {
+          setStatus("status.restoreAllReview", {
+            count: outcome.payload.transactions.length
+          });
+        }
+      } else if (outcome.outcome === "refused") {
+        showRefusal(outcome.payload);
+      } else if (outcome.outcome === "failed") {
+        setStatus("status.commandFailed", { detail: failureText(outcome.payload) });
+      } else if (!showWorkerOutcome(outcome)) {
+        setStatus("status.unexpectedOutcome", { detail: outcome.outcome });
+      }
+    } catch (error) {
+      setStatus("status.error", { detail: String(error) });
+    } finally {
+      state.switchInFlight = false;
+      renderProfileRun();
+      renderApplyAvailability();
+    }
+  }
+
+  async function commitSwitch() {
+    const preview = state.switchPreview;
+    if (!invoke || !preview || busy()) {
+      return;
+    }
+    const transactionIds = preview.transactions.map(
+      (transaction) => transaction.transaction_id
+    );
+    state.switchInFlight = true;
+    renderProfileRun();
+    renderApplyAvailability();
+    try {
+      if (state.restoreAllMode) {
+        const outcome = await invoke("restore_all_managed_changes", {
+          previewId: preview.id,
+          transactionIds
+        });
+        if (outcome.outcome === "completed") {
+          state.switchPreview = null;
+          state.switchReport = outcome.payload;
+          await loadRecovery();
+          await loadProfileStatus();
+          if (outcome.payload.complete) {
+            setStatus("status.restoreAllComplete", {
+              count: outcome.payload.items.length
+            });
+          } else {
+            setStatus("status.restoreAllIncomplete", {
+              count: outcome.payload.items.filter(
+                (item) => item.result && item.result.result === "restored"
+              ).length
+            });
+          }
+        } else {
+          handleWriteOutcome(outcome);
+        }
+      } else {
+        const target = state.switchTargetId;
+        const outcome = await invoke("begin_profile_switch", {
+          profileId: target,
+          previewId: preview.id,
+          transactionIds
+        });
+        if (outcome.outcome === "completed") {
+          state.switchPreview = null;
+          state.switchReport = outcome.payload;
+          await loadRecovery();
+          await loadProfileStatus();
+          state.profileId = target;
+          state.preview = null;
+          renderProfileSelector();
+          renderPreview();
+          await loadPreview({ quiet: true });
+          if (outcome.payload.complete) {
+            setStatus("status.switchRestored", {
+              profile: profileName(target)
+            });
+          } else {
+            setStatus("status.switchIncomplete", {
+              detail: switchBlockerText(
+                outcome.payload.switch ? outcome.payload.switch.blocker : null
+              )
+            });
+          }
+        } else {
+          handleWriteOutcome(outcome);
+        }
+      }
+    } catch (error) {
+      setStatus("status.writeFailed", { detail: String(error) });
+    } finally {
+      state.switchInFlight = false;
+      renderProfileRun();
+      renderApplyAvailability();
+    }
+    if (!state.restoreAllMode) {
+      await finishSwitchIfResolved();
+    }
+  }
+
+  function handleWriteOutcome(outcome) {
+    if (outcome.outcome === "refused") {
+      rememberBuildChange(outcome.payload);
+      showWriteRefusal(outcome.payload);
+    } else if (outcome.outcome === "failed") {
+      setStatus("status.commandFailed", { detail: failureText(outcome.payload) });
+    } else if (outcome.outcome === "recovery_required") {
+      state.recovery = outcome.payload;
+      renderRecovery();
+      setStatus("status.recoveryRequired");
+    } else if (!showWorkerOutcome(outcome)) {
+      setStatus("status.unexpectedOutcome", { detail: outcome.outcome });
+    }
+  }
+
+  async function completeSwitch(runId) {
+    if (!invoke || busy() || !runId) {
+      return;
+    }
+    state.switchInFlight = true;
+    renderProfileRun();
+    renderApplyAvailability();
+    try {
+      const outcome = await invoke("complete_profile_switch", { runId });
+      if (outcome.outcome === "completed") {
+        state.switchResult = outcome.payload;
+        if (outcome.payload.complete) {
+          setStatus("status.switchComplete", {
+            profile: profileName(
+              state.switchTargetId || state.profileId
+            )
+          });
+        } else {
+          setStatus("status.switchNotComplete", {
+            phase: runPhaseText(outcome.payload.phase),
+            detail: switchBlockerText(outcome.payload.blocker)
+          });
+        }
+        await loadProfileStatus();
+      } else {
+        handleWriteOutcome(outcome);
+      }
+    } catch (error) {
+      setStatus("status.writeFailed", { detail: String(error) });
+    } finally {
+      state.switchInFlight = false;
+      renderProfileRun();
+      renderApplyAvailability();
+    }
+  }
+
+  async function continueProfileRun() {
+    if (busy()) {
+      return;
+    }
+    const info = switchInfo();
+    if (info && info.target_run.phase === "restoring_previous") {
+      await requestSwitch(info.target_run.profile_id);
+      return;
+    }
+    const profileId =
+      (info && info.target_run.profile_id) ||
+      (state.machine && state.machine.run ? state.machine.run.profile_id : null);
+    if (!profileId) {
+      return;
+    }
+    state.profileId = profileId;
+    state.preview = null;
+    state.restoreAllMode = false;
+    state.switchPreview = null;
+    renderProfileSelector();
+    renderPreview();
+    await loadPreview();
+    await finishSwitchIfResolved();
+  }
+
+  async function resumeSwitch() {
+    const info = switchInfo();
+    if (!info) {
+      return;
+    }
+    if (info.target_run.phase === "restoring_previous") {
+      setStatus("status.switchRestoreIncomplete", {
+        profile: profileName(info.target_run.profile_id)
+      });
+      return;
+    }
+    state.profileId = info.target_run.profile_id;
+    state.preview = null;
+    renderProfileSelector();
+    await loadPreview({ quiet: true });
+    await finishSwitchIfResolved();
   }
 
   async function loadPreview(options = {}) {
@@ -1155,6 +1808,63 @@
     applyPreviewAction(actions[0].action_id);
   }
 
+  function unresolvedNoOpActions() {
+    const preview = state.preview;
+    const info = switchInfo();
+    if (!preview || !info) {
+      return [];
+    }
+    const recorded = new Set(
+      info.target_run.actions
+        .filter((action) => action.result)
+        .map((action) => action.action_id)
+    );
+    return preview.actions.filter(
+      (action) => action.disposition === "no_op" && !recorded.has(action.action_id)
+    );
+  }
+
+  async function recordNoOpActions() {
+    const preview = state.preview;
+    const runId = switchRunId();
+    if (!invoke || !preview || !runId) {
+      return;
+    }
+    const limit = preview.actions.length + 1;
+    for (let attempt = 0; attempt < limit; attempt += 1) {
+      const pending = unresolvedNoOpActions();
+      if (pending.length === 0) {
+        return;
+      }
+      try {
+        const outcome = await invoke("apply_profile_action", {
+          runId,
+          previewId: preview.id,
+          actionId: pending[0].action_id,
+          consentPreviewId: preview.id
+        });
+        if (outcome.outcome !== "completed") {
+          return;
+        }
+      } catch (error) {
+        return;
+      }
+      await loadProfileStatus();
+    }
+  }
+
+  async function finishSwitchIfResolved() {
+    const runId = switchRunId();
+    if (!invoke || !runId || busy()) {
+      return;
+    }
+    await recordNoOpActions();
+    await loadProfileStatus();
+    if (applicableActions().length === 0) {
+      await completeSwitch(runId);
+    }
+  }
+
   async function applyPreviewAction(actionId) {
     const preview = state.preview;
     if (
@@ -1169,17 +1879,54 @@
     if (!action || action.disposition !== "applicable") {
       return;
     }
+    let runId = switchRunId();
+    const inSwitch = Boolean(runId && switchTargetProfileId() === preview.profile_id);
     state.applyInFlight = true;
     renderApplyAvailability();
     const previewId = preview.id;
     let reloadRecovery = true;
+    let runApplied = false;
     try {
-      const outcome = await invoke("apply_preview_action", {
-        previewId,
-        actionId,
-        consentPreviewId: previewId
-      });
-      if (outcome.outcome === "completed") {
+      if (!inSwitch && !runId && state.machine) {
+        const begun = await invoke("begin_profile_run", { previewId });
+        if (begun.outcome !== "completed") {
+          handleWriteOutcome(begun);
+          return;
+        }
+        runId = begun.payload.id;
+      }
+      const useRun = Boolean(runId);
+      const outcome = useRun
+        ? await invoke("apply_profile_action", {
+            runId,
+            previewId,
+            actionId,
+            consentPreviewId: previewId
+          })
+        : await invoke("apply_preview_action", {
+            previewId,
+            actionId,
+            consentPreviewId: previewId
+          });
+      if (outcome.outcome === "completed" && useRun) {
+        runApplied = true;
+        state.buildChange = null;
+        if (outcome.payload.result === "no_op") {
+          setStatus("status.noOpRecorded", { actionId });
+        } else {
+          const change = outcome.payload.payload;
+          state.lastChange = change;
+          renderChange();
+          setStatus("status.applyVerified", {
+            service: change.service,
+            actionId: change.action_id,
+            state: change.verified_state || change.operation,
+            transactionId: change.transaction_id
+          });
+        }
+        await loadProfileStatus();
+        await loadPreview({ quiet: true });
+      } else if (outcome.outcome === "completed") {
         state.buildChange = null;
         state.lastChange = outcome.payload;
         renderChange();
@@ -1189,6 +1936,7 @@
           state: outcome.payload.verified_state || outcome.payload.operation,
           transactionId: outcome.payload.transaction_id
         });
+        await loadProfileStatus();
         await loadPreview({ quiet: true });
       } else if (outcome.outcome === "recovery_required") {
         state.lastChange = null;
@@ -1213,6 +1961,9 @@
       }
       state.applyInFlight = false;
       renderApplyAvailability();
+    }
+    if (runApplied && inSwitch) {
+      await finishSwitchIfResolved();
     }
   }
 
@@ -1241,6 +1992,7 @@
           state: outcome.payload.verified_state || outcome.payload.operation,
           transactionId: outcome.payload.transaction_id
         });
+        await loadProfileStatus();
         await loadPreview({ quiet: true });
       } else if (outcome.outcome === "recovery_required") {
         state.lastChange = null;
@@ -1289,6 +2041,7 @@
           state: outcome.payload.verified_state || outcome.payload.operation,
           transactionId: outcome.payload.transaction_id
         });
+        await loadProfileStatus();
         await loadPreview({ quiet: true });
       } else if (outcome.outcome === "recovery_required") {
         state.recovery = outcome.payload;
@@ -1343,6 +2096,7 @@
           state: outcome.payload.verified_state || outcome.payload.operation,
           transactionId: outcome.payload.transaction_id
         });
+        await loadProfileStatus();
         await loadPreview({ quiet: true });
       } else if (outcome.outcome === "recovery_required") {
         state.recovery = outcome.payload;
@@ -1394,6 +2148,7 @@
           transactionId: outcome.payload.transaction_id,
           service: outcome.payload.service
         });
+        await loadProfileStatus();
         await loadPreview({ quiet: true });
       } else if (outcome.outcome === "recovery_required") {
         state.recovery = outcome.payload;
@@ -1452,6 +2207,7 @@
     } finally {
       state.clearInFlight = false;
       await loadRecovery();
+      await loadProfileStatus();
       renderApplyAvailability();
     }
   }
@@ -1461,15 +2217,24 @@
   elements.undo.addEventListener("click", undoChange);
   elements.restoreAnyway.addEventListener("click", restoreAnyway);
   elements.clearHistory.addEventListener("click", clearHistory);
+  elements.switchCommit.addEventListener("click", commitSwitch);
+  elements.profileRunContinue.addEventListener("click", continueProfileRun);
+  elements.profileRunRestoreAll.addEventListener("click", requestRestoreAll);
   elements.customProfileSave.addEventListener("click", saveCustomProfile);
   elements.customProfileDownload.addEventListener("click", downloadCustomProfile);
   document.querySelectorAll("[data-lang]").forEach((button) => {
     button.addEventListener("click", () => setLanguage(button.dataset.lang));
   });
 
-  setLanguage("en");
-  loadCatalog();
-  loadCustomProfiles();
-  loadPreview();
-  loadRecovery();
+  async function start() {
+    setLanguage("en");
+    await loadCatalog();
+    await loadCustomProfiles();
+    await loadPreview();
+    await loadRecovery();
+    await loadProfileStatus();
+    await resumeSwitch();
+  }
+
+  start();
 })();

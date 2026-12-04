@@ -910,10 +910,16 @@ fn restore_all_consent_must_name_the_preview_and_its_exact_transactions() {
 }
 
 #[test]
-fn restore_all_does_not_accept_a_switch_purpose_until_the_switch_exists() {
+fn a_switch_purpose_restores_the_active_profile_and_starts_the_target_run() {
     let scratch = Scratch::new("switch-purpose");
     let adapter = FakeAdapter::new();
-    set_services(&adapter, &[("DiagTrack", running_automatic())]);
+    set_services(
+        &adapter,
+        &[
+            ("DiagTrack", running_automatic()),
+            ("SysMain", running_automatic()),
+        ],
+    );
     apply_run(&scratch, &adapter, &["diagtrack-privacy"]);
     let domain = scratch.domain(adapter.clone());
     let preview = restore_preview(&domain);
@@ -922,11 +928,42 @@ fn restore_all_does_not_accept_a_switch_purpose_until_the_switch_exists() {
         ..consent_for(&preview)
     };
 
-    assert_eq!(
-        domain.restore_all_managed_changes(&switch),
-        CommandOutcome::Refused(Refusal::RestorePurposeUnsupported)
+    let report = completed_report(domain.restore_all_managed_changes(&switch));
+
+    assert!(report.complete);
+    let stage = report.switch.expect("a switch stage is reported");
+    assert_eq!(stage.source_run_id.as_str(), "run-1");
+    assert_eq!(stage.target_run_id.as_str(), "run-2");
+    assert!(
+        matches!(
+            stage.phase,
+            optimi_domain::profile_run::ProfileRunPhase::ApplyingTarget
+        ),
+        "the target run waits for its own reviewed actions"
     );
-    assert_eq!(adapter.write_count(), 0);
+    let runs = scratch.store().profile_runs().expect("runs read");
+    assert_eq!(
+        runs.iter()
+            .map(|run| (run.id.as_str(), run.phase))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "run-1",
+                optimi_domain::profile_run::ProfileRunPhase::Restored
+            ),
+            (
+                "run-2",
+                optimi_domain::profile_run::ProfileRunPhase::ApplyingTarget
+            ),
+        ]
+    );
+    assert_eq!(
+        adapter.writes(),
+        vec![Write::Service {
+            service: "DiagTrack".to_owned(),
+            state: running_automatic()
+        }]
+    );
 }
 
 #[test]
