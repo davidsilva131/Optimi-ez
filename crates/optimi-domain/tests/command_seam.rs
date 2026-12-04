@@ -488,7 +488,7 @@ impl JournalStore for RecordingJournal {
         }
         let mut records = lock(&self.records);
         let before = records.len();
-        records.retain(|record| !record.state.is_terminal());
+        records.retain(|record| !record.state.is_disposable_history());
         let retained = records.len();
         lock(&self.events).push("journal:clear".to_owned());
         Ok(ClearedHistory {
@@ -579,6 +579,7 @@ fn journaled_service_transaction(
 ) -> JournalRecord {
     JournalRecord {
         transaction_id: TransactionId::parse(transaction_id).expect("transaction id is valid"),
+        profile_run_id: None,
         action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
         windows_version: WindowsVersion {
             major: 10,
@@ -614,6 +615,7 @@ fn journaled_registry_transaction(
 ) -> JournalRecord {
     JournalRecord {
         transaction_id: TransactionId::parse(transaction_id).expect("transaction id is valid"),
+        profile_run_id: None,
         action_id: ActionId::parse("registry-fixture").expect("action id is valid"),
         windows_version: WindowsVersion {
             major: 10,
@@ -1749,7 +1751,7 @@ fn recovery_status_counts_terminal_transactions_available_for_manual_deletion() 
 }
 
 #[test]
-fn clear_history_removes_only_terminal_transactions_and_reports_counts() {
+fn clear_history_retains_verified_managed_changes_and_reports_counts() {
     let (domain, journal) = recording_domain(ready_adapter());
     for (transaction_id, state) in [
         ("tx-applying", TransactionState::Applying),
@@ -1769,8 +1771,8 @@ fn clear_history_removes_only_terminal_transactions_and_reports_counts() {
     assert_eq!(
         outcome,
         CommandOutcome::Completed(ClearedHistory {
-            removed: 3,
-            retained: 3,
+            removed: 2,
+            retained: 4,
         })
     );
     let states: Vec<TransactionState> = journal
@@ -1782,6 +1784,7 @@ fn clear_history_removes_only_terminal_transactions_and_reports_counts() {
         states,
         vec![
             TransactionState::Applying,
+            TransactionState::Verified,
             TransactionState::RecoveryRequired,
             TransactionState::Restoring,
         ]
@@ -1803,6 +1806,12 @@ fn clear_history_is_idempotent() {
             TransactionState::Applying,
         ))
         .expect("pending record appends");
+    journal
+        .append(journaled_transaction(
+            "tx-restored",
+            TransactionState::Restored,
+        ))
+        .expect("restored record appends");
 
     let first = domain.clear_history();
     let second = domain.clear_history();
@@ -1811,17 +1820,17 @@ fn clear_history_is_idempotent() {
         first,
         CommandOutcome::Completed(ClearedHistory {
             removed: 1,
-            retained: 1,
+            retained: 2,
         })
     );
     assert_eq!(
         second,
         CommandOutcome::Completed(ClearedHistory {
             removed: 0,
-            retained: 1,
+            retained: 2,
         })
     );
-    assert_eq!(journal.snapshot().len(), 1);
+    assert_eq!(journal.snapshot().len(), 2);
 }
 
 #[test]

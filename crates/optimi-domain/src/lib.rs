@@ -5,4 +5,5 @@ pub mod custom_profile;
 pub mod id;
 pub mod journal;
 pub mod model;
+pub mod profile_run;
 pub mod registry;

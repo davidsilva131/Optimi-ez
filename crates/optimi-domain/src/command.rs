@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapter::SystemAdapter;
 use crate::catalog::{Catalog, CatalogAction};
-use crate::id::{ActionId, PreviewId, ProfileId, TransactionId};
+use crate::id::{ActionId, PreviewId, ProfileId, ProfileRunId, TransactionId};
 use crate::journal::{
     ClearedHistory, JournalError, JournalLock, JournalOperation, JournalRecord, JournalStore,
     TransactionState,
@@ -14,6 +14,10 @@ use crate::model::{
     ActionPreview, Disposition, DispositionReason, Gate, Observation, Operation, OperationSnapshot,
     PlatformSupport, Precondition, Preview, PrinterPresence, ReadFailure, ServiceRunState,
     ServiceSnapshot, ServiceStartType, ServiceState, VerifiedChange, WindowsVersion, WriteFailure,
+};
+use crate::profile_run::{
+    ActionRunResult, ProfileActionRun, ProfileBlocker, ProfileRun, ProfileRunOrigin,
+    ProfileRunPhase, ProfileSelectionError, ProfileSelectionSnapshot, ProfileStatus, reconcile,
 };
 use crate::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 
@@ -130,6 +134,53 @@ pub enum Refusal {
         transaction_id: String,
     },
     AbandonConsentMismatch,
+    InvalidProfileSelection {
+        detail: ProfileSelectionError,
+    },
+    ProfileStateBlocked {
+        blocker: ProfileBlocker,
+    },
+    ProfileRunBlocksApply {
+        run_id: String,
+        phase: ProfileRunPhase,
+    },
+    UnknownProfileRun {
+        run_id: String,
+    },
+    ProfileRunResolved {
+        run_id: String,
+    },
+    ActionNotInProfileRun {
+        run_id: String,
+        action_id: String,
+    },
+    ProfileActionResolved {
+        action_id: String,
+        result: ActionRunResult,
+    },
+    PreviewNotForProfileRun {
+        preview_id: String,
+        run_id: String,
+    },
+    IdentityUnavailable,
+}
+
+impl Refusal {
+    fn leaves_profile_action_unresolved(&self) -> bool {
+        !matches!(
+            self,
+            Self::WriteInProgress
+                | Self::InvalidProfileSelection { .. }
+                | Self::ProfileStateBlocked { .. }
+                | Self::ProfileRunBlocksApply { .. }
+                | Self::UnknownProfileRun { .. }
+                | Self::ProfileRunResolved { .. }
+                | Self::ActionNotInProfileRun { .. }
+                | Self::ProfileActionResolved { .. }
+                | Self::PreviewNotForProfileRun { .. }
+                | Self::IdentityUnavailable
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +356,13 @@ pub enum CommandOutcome<T> {
     Failed(CommandFailure),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", content = "payload", rename_all = "snake_case")]
+pub enum ProfileActionOutcome {
+    Verified(VerifiedChange),
+    NoOp { action_id: ActionId },
+}
+
 #[derive(Clone)]
 struct IssuedPreview {
     preview: Preview,
@@ -338,6 +396,7 @@ pub struct DomainService<A, J> {
     catalog: Catalog,
     preview_sequence: AtomicU64,
     transaction_sequence: AtomicU64,
+    profile_run_sequence: AtomicU64,
     previews: Mutex<Vec<IssuedPreview>>,
     write_gate: Mutex<WriteGate>,
 }
@@ -368,6 +427,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
             catalog,
             preview_sequence: AtomicU64::new(0),
             transaction_sequence: AtomicU64::new(0),
+            profile_run_sequence: AtomicU64::new(0),
             previews: Mutex::new(Vec::new()),
             write_gate: Mutex::new(WriteGate { in_flight: false }),
         }
@@ -439,6 +499,44 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
         if &consent.preview_id != preview_id {
             return CommandOutcome::Refused(Refusal::ConsentMismatch);
         }
+        match self.apply_core(preview_id, None) {
+            CommandOutcome::Completed(ProfileActionOutcome::Verified(change)) => {
+                CommandOutcome::Completed(change)
+            }
+            CommandOutcome::Completed(ProfileActionOutcome::NoOp { .. }) => {
+                CommandOutcome::Refused(Refusal::NoApplicableAction {
+                    preview_id: preview_id.to_string(),
+                })
+            }
+            CommandOutcome::Refused(refusal) => CommandOutcome::Refused(refusal),
+            CommandOutcome::RecoveryRequired(status) => CommandOutcome::RecoveryRequired(status),
+            CommandOutcome::Failed(failure) => CommandOutcome::Failed(failure),
+        }
+    }
+
+    pub fn apply_action(
+        &self,
+        run_id: &ProfileRunId,
+        preview_id: &PreviewId,
+        consent: &ActionConsent,
+    ) -> CommandOutcome<ProfileActionOutcome> {
+        if &consent.preview_id != preview_id {
+            return CommandOutcome::Refused(Refusal::ConsentMismatch);
+        }
+        let outcome = self.apply_core(preview_id, Some((run_id, &consent.action_id)));
+        if let CommandOutcome::Refused(refusal) = &outcome {
+            if refusal.leaves_profile_action_unresolved() {
+                self.mark_action_not_applied(run_id, &consent.action_id);
+            }
+        }
+        outcome
+    }
+
+    fn apply_core(
+        &self,
+        preview_id: &PreviewId,
+        run_action: Option<(&ProfileRunId, &ActionId)>,
+    ) -> CommandOutcome<ProfileActionOutcome> {
         let _guard = match self.begin_write() {
             WriteStart::Acquired(guard) => guard,
             WriteStart::Busy => return CommandOutcome::Refused(Refusal::WriteInProgress),
@@ -452,41 +550,146 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 return CommandOutcome::RecoveryRequired(RecoveryStatus::journal_unavailable());
             }
         };
+        let runs = match self.journal.profile_runs() {
+            Ok(runs) => runs,
+            Err(_) => {
+                return CommandOutcome::RecoveryRequired(RecoveryStatus::journal_unavailable());
+            }
+        };
         if records.iter().any(|record| record.state.is_pending()) {
             return CommandOutcome::RecoveryRequired(recovery_status(&records));
         }
+        if let Some(blocker) = reconcile(&runs, &records).blocker {
+            if !matches!(blocker, ProfileBlocker::LegacyManagedChanges { .. }) {
+                return CommandOutcome::Refused(Refusal::ProfileStateBlocked { blocker });
+            }
+        }
+        if let Some(blocker) = self.untrusted_profile_action(&runs) {
+            return CommandOutcome::Refused(Refusal::ProfileStateBlocked { blocker });
+        }
+        let run = match run_action {
+            Some((run_id, action_id)) => {
+                let Some(run) = runs.iter().find(|run| &run.id == run_id) else {
+                    return CommandOutcome::Refused(Refusal::UnknownProfileRun {
+                        run_id: run_id.to_string(),
+                    });
+                };
+                if let Some(other) = runs
+                    .iter()
+                    .find(|other| &other.id != run_id && blocks_new_run(other, &records))
+                {
+                    return CommandOutcome::Refused(Refusal::ProfileRunBlocksApply {
+                        run_id: other.id.to_string(),
+                        phase: other.phase,
+                    });
+                }
+                if !run.phase.allows_apply() {
+                    return CommandOutcome::Refused(Refusal::ProfileRunResolved {
+                        run_id: run_id.to_string(),
+                    });
+                }
+                if run.action(action_id).is_none() {
+                    return CommandOutcome::Refused(Refusal::ActionNotInProfileRun {
+                        run_id: run_id.to_string(),
+                        action_id: action_id.to_string(),
+                    });
+                }
+                if let Some(result) = run.result_for(action_id) {
+                    if result.is_resolved() {
+                        return CommandOutcome::Refused(Refusal::ProfileActionResolved {
+                            action_id: action_id.to_string(),
+                            result,
+                        });
+                    }
+                }
+                Some(run.clone())
+            }
+            None => {
+                if let Some(run) = runs.iter().find(|run| blocks_new_run(run, &records)) {
+                    return CommandOutcome::Refused(Refusal::ProfileRunBlocksApply {
+                        run_id: run.id.to_string(),
+                        phase: run.phase,
+                    });
+                }
+                None
+            }
+        };
         let Some(issued) = self.issued_preview(preview_id) else {
             return CommandOutcome::Refused(Refusal::PreviewNotCurrent {
                 preview_id: preview_id.to_string(),
             });
         };
-        if issued.preview.actions.iter().any(|action| {
-            matches!(
-                action.disposition,
-                Disposition::Blocked | Disposition::Unknown
-            )
-        }) {
-            return CommandOutcome::Refused(Refusal::NoApplicableAction {
-                preview_id: preview_id.to_string(),
-            });
+        if let Some(run) = &run {
+            if issued.preview.profile_id != run.profile_id
+                || issued.preview.catalog_version != run.catalog_version
+            {
+                return CommandOutcome::Refused(Refusal::PreviewNotForProfileRun {
+                    preview_id: preview_id.to_string(),
+                    run_id: run.id.to_string(),
+                });
+            }
         }
-        let applicable: Vec<&ActionPreview> = issued
-            .preview
-            .actions
-            .iter()
-            .filter(|action| action.disposition == Disposition::Applicable)
-            .collect();
-        let Some(action_preview) = applicable.first().copied() else {
-            return CommandOutcome::Refused(Refusal::NoApplicableAction {
-                preview_id: preview_id.to_string(),
-            });
+        let action_preview = match run_action {
+            Some((_, action_id)) => {
+                let Some(action_preview) = issued
+                    .preview
+                    .actions
+                    .iter()
+                    .find(|action| &action.action_id == action_id)
+                else {
+                    return CommandOutcome::Refused(Refusal::ActionNotInPreview {
+                        preview_id: preview_id.to_string(),
+                        action_id: action_id.to_string(),
+                    });
+                };
+                if action_preview.disposition == Disposition::NoOp {
+                    if let Some(run) = &run {
+                        self.record_action(run, action_id, |action| {
+                            action.result = Some(ActionRunResult::NoOp);
+                        });
+                    }
+                    return CommandOutcome::Completed(ProfileActionOutcome::NoOp {
+                        action_id: action_id.clone(),
+                    });
+                }
+                if action_preview.disposition != Disposition::Applicable {
+                    return CommandOutcome::Refused(Refusal::ActionNotApplicable {
+                        action_id: action_id.to_string(),
+                    });
+                }
+                action_preview
+            }
+            None => {
+                if issued.preview.actions.iter().any(|action| {
+                    matches!(
+                        action.disposition,
+                        Disposition::Blocked | Disposition::Unknown
+                    )
+                }) {
+                    return CommandOutcome::Refused(Refusal::NoApplicableAction {
+                        preview_id: preview_id.to_string(),
+                    });
+                }
+                let applicable: Vec<&ActionPreview> = issued
+                    .preview
+                    .actions
+                    .iter()
+                    .filter(|action| action.disposition == Disposition::Applicable)
+                    .collect();
+                let Some(action_preview) = applicable.first().copied() else {
+                    return CommandOutcome::Refused(Refusal::NoApplicableAction {
+                        preview_id: preview_id.to_string(),
+                    });
+                };
+                if applicable.len() > 1 {
+                    return CommandOutcome::Refused(Refusal::BatchApplyUnsupported {
+                        preview_id: preview_id.to_string(),
+                        actions: applicable.len(),
+                    });
+                }
+                action_preview
+            }
         };
-        if applicable.len() > 1 {
-            return CommandOutcome::Refused(Refusal::BatchApplyUnsupported {
-                preview_id: preview_id.to_string(),
-                actions: applicable.len(),
-            });
-        }
         let action = self
             .catalog
             .action(&action_preview.action_id)
@@ -531,6 +734,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
         let transaction_id = self.next_transaction_id(&records);
         let mut record = JournalRecord {
             transaction_id: transaction_id.clone(),
+            profile_run_id: run.as_ref().map(|run| run.id.clone()),
             action_id: action.id.clone(),
             windows_version,
             interactive_identity,
@@ -547,14 +751,14 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 .operation
                 .set_observed(self.observe(&prepared.operation()));
             record.state = TransactionState::RecoveryRequired;
-            return self.recovery_required(record);
+            return self.recovery_required_in_profile(record, run.as_ref());
         }
 
         let verification = self.observe(&prepared.operation());
         if !prepared.satisfied_by(&verification) {
             record.operation.set_observed(verification);
             record.state = TransactionState::RecoveryRequired;
-            return self.recovery_required(record);
+            return self.recovery_required_in_profile(record, run.as_ref());
         }
         let change = VerifiedChange {
             transaction_id: transaction_id.clone(),
@@ -565,9 +769,73 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
         record.state = TransactionState::Verified;
         if self.journal.update(record.clone()).is_err() {
             record.state = TransactionState::RecoveryRequired;
-            return self.recovery_required(record);
+            return self.recovery_required_in_profile(record, run.as_ref());
         }
-        CommandOutcome::Completed(change)
+        if let Some(run) = &run {
+            self.record_action(run, &change.action_id, |action| {
+                action.transaction_id = Some(change.transaction_id.clone());
+                action.result = Some(ActionRunResult::Verified);
+            });
+        }
+        CommandOutcome::Completed(ProfileActionOutcome::Verified(change))
+    }
+
+    fn record_action(
+        &self,
+        run: &ProfileRun,
+        action_id: &ActionId,
+        mutate: impl FnOnce(&mut ProfileActionRun),
+    ) {
+        let Ok(mut runs) = self.journal.profile_runs() else {
+            return;
+        };
+        let Some(stored) = runs.iter_mut().find(|stored| stored.id == run.id) else {
+            return;
+        };
+        let Some(action) = stored.action_mut(action_id) else {
+            return;
+        };
+        mutate(action);
+        stored.settle();
+        let _ = self.journal.update_profile_run(stored.clone());
+    }
+
+    fn mark_action_not_applied(&self, run_id: &ProfileRunId, action_id: &ActionId) {
+        let _guard = match self.begin_write() {
+            WriteStart::Acquired(guard) => guard,
+            WriteStart::Busy | WriteStart::Unavailable => return,
+        };
+        let Ok(mut runs) = self.journal.profile_runs() else {
+            return;
+        };
+        let Some(run) = runs.iter_mut().find(|run| &run.id == run_id) else {
+            return;
+        };
+        let Some(action) = run.action_mut(action_id) else {
+            return;
+        };
+        if action.result.is_some() {
+            return;
+        }
+        action.result = Some(ActionRunResult::NotApplied);
+        run.settle();
+        let _ = self.journal.update_profile_run(run.clone());
+    }
+
+    fn recovery_required_in_profile(
+        &self,
+        record: JournalRecord,
+        run: Option<&ProfileRun>,
+    ) -> CommandOutcome<ProfileActionOutcome> {
+        if let Some(run) = run {
+            self.record_action(run, &record.action_id, |action| {
+                action.transaction_id = Some(record.transaction_id.clone());
+                action.result = Some(ActionRunResult::RecoveryRequired);
+            });
+        }
+        let status = RecoveryStatus::pending(&record);
+        let _ = self.journal.update(record);
+        CommandOutcome::RecoveryRequired(status)
     }
 
     fn prepare_change(
@@ -798,6 +1066,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
         if self.journal.update(record).is_err() {
             return CommandOutcome::Failed(CommandFailure::JournalWrite);
         }
+        self.resolve_transaction_in_run(&abandoned.transaction_id);
         CommandOutcome::Completed(abandoned)
     }
 
@@ -924,6 +1193,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                         if self.journal.update(record).is_err() {
                             return CommandOutcome::Failed(CommandFailure::JournalWrite);
                         }
+                        self.resolve_transaction_in_run(transaction_id);
                         return CommandOutcome::Completed(change);
                     }
                     Restoration::Conflict => {
@@ -968,6 +1238,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                     record.state = TransactionState::RecoveryRequired;
                     return self.recovery_required(record);
                 }
+                self.resolve_transaction_in_run(&record.transaction_id);
                 CommandOutcome::Completed(change)
             }
             JournalOperation::Registry {
@@ -1021,6 +1292,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                         if self.journal.update(record).is_err() {
                             return CommandOutcome::Failed(CommandFailure::JournalWrite);
                         }
+                        self.resolve_transaction_in_run(transaction_id);
                         return CommandOutcome::Completed(change);
                     }
                     Restoration::Conflict => {
@@ -1071,6 +1343,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                     record.state = TransactionState::RecoveryRequired;
                     return self.recovery_required(record);
                 }
+                self.resolve_transaction_in_run(&record.transaction_id);
                 CommandOutcome::Completed(change)
             }
         }
@@ -1081,6 +1354,98 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
             Ok(records) => CommandOutcome::Completed(recovery_status(&records)),
             Err(_) => CommandOutcome::Completed(RecoveryStatus::journal_unavailable()),
         }
+    }
+
+    pub fn profile_status(&self) -> CommandOutcome<ProfileStatus> {
+        let records = match self.journal.records() {
+            Ok(records) => records,
+            Err(_) => return CommandOutcome::Completed(ProfileStatus::journal_untrusted()),
+        };
+        let runs = match self.journal.profile_runs() {
+            Ok(runs) => runs,
+            Err(_) => return CommandOutcome::Completed(ProfileStatus::journal_untrusted()),
+        };
+        let mut status = reconcile(&runs, &records);
+        if status.blocker.is_none() {
+            if let Some(blocker) = self.untrusted_profile_action(&runs) {
+                status.blocker = Some(blocker);
+                status.writes_permitted = false;
+            }
+        }
+        CommandOutcome::Completed(status)
+    }
+
+    pub fn begin_profile_run(
+        &self,
+        selection: &ProfileSelectionSnapshot,
+    ) -> CommandOutcome<ProfileRun> {
+        if let Err(detail) = selection.validate(&self.catalog) {
+            return CommandOutcome::Refused(Refusal::InvalidProfileSelection { detail });
+        }
+        let _guard = match self.begin_write() {
+            WriteStart::Acquired(guard) => guard,
+            WriteStart::Busy => return CommandOutcome::Refused(Refusal::WriteInProgress),
+            WriteStart::Unavailable => {
+                return CommandOutcome::Failed(CommandFailure::JournalWrite);
+            }
+        };
+        let records = match self.journal.records() {
+            Ok(records) => records,
+            Err(_) => return CommandOutcome::Failed(CommandFailure::JournalRead),
+        };
+        let runs = match self.journal.profile_runs() {
+            Ok(runs) => runs,
+            Err(_) => return CommandOutcome::Failed(CommandFailure::JournalRead),
+        };
+        if records.iter().any(|record| record.state.is_pending()) {
+            return CommandOutcome::RecoveryRequired(recovery_status(&records));
+        }
+        if let Some(blocker) = reconcile(&runs, &records).blocker {
+            return CommandOutcome::Refused(Refusal::ProfileStateBlocked { blocker });
+        }
+        if let Some(blocker) = self.untrusted_profile_action(&runs) {
+            return CommandOutcome::Refused(Refusal::ProfileStateBlocked { blocker });
+        }
+        for run in &runs {
+            if run.owns_managed_changes(&records)
+                || matches!(
+                    run.phase,
+                    ProfileRunPhase::RestoringPrevious | ProfileRunPhase::ApplyingTarget
+                )
+            {
+                return CommandOutcome::Refused(Refusal::ProfileRunBlocksApply {
+                    run_id: run.id.to_string(),
+                    phase: run.phase,
+                });
+            }
+        }
+        for run in &runs {
+            if matches!(
+                run.phase,
+                ProfileRunPhase::Applying | ProfileRunPhase::Active | ProfileRunPhase::Partial
+            ) {
+                let mut resolved = run.clone();
+                resolved.phase = ProfileRunPhase::Restored;
+                if self.journal.update_profile_run(resolved).is_err() {
+                    return CommandOutcome::Failed(CommandFailure::JournalWrite);
+                }
+            }
+        }
+        let initiating_identity = match self.adapter.interactive_identity() {
+            Ok(identity) => identity,
+            Err(_) => return CommandOutcome::Refused(Refusal::IdentityUnavailable),
+        };
+        let run = ProfileRun::create(
+            self.next_profile_run_id(&runs),
+            selection,
+            initiating_identity,
+            ProfileRunOrigin::DirectApply,
+            ProfileRunPhase::Applying,
+        );
+        if self.journal.append_profile_run(run.clone()).is_err() {
+            return CommandOutcome::Failed(CommandFailure::JournalWrite);
+        }
+        CommandOutcome::Completed(run)
     }
 
     pub fn clear_history(&self) -> CommandOutcome<ClearedHistory> {
@@ -1184,6 +1549,20 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
             Ok(snapshot) => Observation::observed(snapshot),
             Err(failure) => Observation::unavailable(failure),
         }
+    }
+
+    fn untrusted_profile_action(&self, runs: &[ProfileRun]) -> Option<ProfileBlocker> {
+        runs.iter()
+            .filter(|run| run.phase.is_unresolved())
+            .find_map(|run| {
+                run.actions
+                    .iter()
+                    .find(|action| self.catalog.action(&action.action_id).is_none())
+                    .map(|action| ProfileBlocker::UnknownCatalogAction {
+                        run_id: run.id.clone(),
+                        action_id: action.action_id.clone(),
+                    })
+            })
     }
 
     fn record_matches_catalog(&self, record: &JournalRecord) -> bool {
@@ -1343,6 +1722,41 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 return transaction_id;
             }
         }
+    }
+
+    fn next_profile_run_id(&self, runs: &[ProfileRun]) -> ProfileRunId {
+        loop {
+            let sequence = self.profile_run_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            let run_id = ProfileRunId::parse(format!("run-{sequence}"))
+                .expect("generated profile run id is valid");
+            if !runs.iter().any(|run| run.id == run_id) {
+                return run_id;
+            }
+        }
+    }
+
+    fn resolve_transaction_in_run(&self, transaction_id: &TransactionId) {
+        let Ok(mut runs) = self.journal.profile_runs() else {
+            return;
+        };
+        let Some(index) = runs.iter().position(|run| {
+            run.actions
+                .iter()
+                .any(|action| action.transaction_id.as_ref() == Some(transaction_id))
+        }) else {
+            return;
+        };
+        let run = &mut runs[index];
+        let Some(action) = run
+            .actions
+            .iter_mut()
+            .find(|action| action.transaction_id.as_ref() == Some(transaction_id))
+        else {
+            return;
+        };
+        action.result = Some(ActionRunResult::Restored);
+        run.settle();
+        let _ = self.journal.update_profile_run(run.clone());
     }
 }
 
@@ -1545,6 +1959,10 @@ fn delayed_start_diff(
         }
         _ => RestoreFieldDiff::unavailable(snapshot.delayed_start),
     })
+}
+
+fn blocks_new_run(run: &ProfileRun, records: &[JournalRecord]) -> bool {
+    run.phase.is_unresolved() || run.owns_managed_changes(records)
 }
 
 fn recovery_status(records: &[JournalRecord]) -> RecoveryStatus {

@@ -131,6 +131,7 @@ fn transaction() -> TransactionId {
 fn record() -> JournalRecord {
     JournalRecord {
         transaction_id: transaction(),
+        profile_run_id: None,
         action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
         windows_version: windows_version(),
         interactive_identity: identity(),
@@ -365,7 +366,7 @@ fn a_valid_signed_journal_restores_the_recorded_snapshot() {
 }
 
 #[test]
-fn clearing_terminal_history_keeps_pending_transactions_and_valid_macs() {
+fn clearing_terminal_history_keeps_managed_transactions_and_valid_macs() {
     let scratch = Scratch::new("clear");
     for (transaction_id, state) in [
         ("tx-applying", TransactionState::Applying),
@@ -387,8 +388,8 @@ fn clearing_terminal_history_keeps_pending_transactions_and_valid_macs() {
     assert_eq!(
         outcome,
         CommandOutcome::Completed(ClearedHistory {
-            removed: 3,
-            retained: 3,
+            removed: 2,
+            retained: 4,
         })
     );
     let records = FileJournal::new(&scratch.journal, key())
@@ -400,9 +401,13 @@ fn clearing_terminal_history_keeps_pending_transactions_and_valid_macs() {
         .collect();
     assert_eq!(
         transaction_ids,
-        vec!["tx-applying", "tx-recovery", "tx-restoring"]
+        vec!["tx-applying", "tx-verified", "tx-recovery", "tx-restoring"]
     );
-    assert!(records.iter().all(|record| record.state.is_pending()));
+    assert!(
+        records
+            .iter()
+            .all(|record| record.state.is_pending() || record.state == TransactionState::Verified)
+    );
 
     let repeated = domain.clear_history();
 
@@ -410,7 +415,7 @@ fn clearing_terminal_history_keeps_pending_transactions_and_valid_macs() {
         repeated,
         CommandOutcome::Completed(ClearedHistory {
             removed: 0,
-            retained: 3,
+            retained: 4,
         })
     );
 }
