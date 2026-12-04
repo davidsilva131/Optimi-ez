@@ -4,15 +4,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::catalog::Catalog;
-use optimi_domain::command::{ActionConsent, CommandOutcome, Consent, DomainService, Refusal};
+use optimi_domain::command::{
+    ActionConsent, CommandOutcome, Consent, DomainService, Refusal, RestoreAllItem,
+    RestoreAllItemResult, RestoreAllReport,
+};
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{
-    ClearedHistory, JournalError, JournalRecord, JournalStore, ReadOnlyJournal,
+    ClearedHistory, JournalError, JournalOperation, JournalRecord, JournalStore, ReadOnlyJournal,
+    TransactionState,
 };
 use optimi_domain::model::{
     ActivePowerPlan, AntiCheatState, Observation, Operation, OperationSnapshot, Preview,
-    PrinterPresence, ReadFailure, ServiceRunState, ServiceStartType, ServiceState, VerifiedChange,
-    WindowsIdentity, WindowsProductType, WindowsVersion, WriteFailure,
+    PrinterPresence, ReadFailure, ServiceRunState, ServiceSnapshot, ServiceStartType, ServiceState,
+    VerifiedChange, WindowsIdentity, WindowsProductType, WindowsVersion, WriteFailure,
 };
 use optimi_domain::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 use optimi_ez::session::{Session, UiOutcome};
@@ -819,4 +823,150 @@ fn the_unprivileged_session_cannot_write_the_machine_journal() {
         seeded
     );
     std::fs::remove_file(&harness.path).expect("seed file is removed");
+}
+
+fn managed_record(transaction_id: &str) -> JournalRecord {
+    JournalRecord {
+        transaction_id: TransactionId::parse(transaction_id).expect("transaction id is valid"),
+        profile_run_id: None,
+        action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+        windows_version: WindowsVersion {
+            major: 10,
+            minor: 0,
+            build: 22631,
+            product_type: WindowsProductType::Workstation,
+        },
+        interactive_identity: WindowsIdentity {
+            account: "player".to_owned(),
+            domain: Some("TEST".to_owned()),
+        },
+        state: TransactionState::Verified,
+        operation: JournalOperation::Service {
+            service: "DiagTrack".to_owned(),
+            snapshot: ServiceSnapshot {
+                service: "DiagTrack".to_owned(),
+                existed: true,
+                state: Some(FakeAdapter::running()),
+            },
+            target: FakeAdapter::state(ServiceRunState::Stopped, ServiceStartType::Disabled),
+            observed: Observation::observed(FakeAdapter::running()),
+        },
+    }
+}
+
+#[test]
+fn restore_all_preview_reads_the_journal_without_starting_the_worker() {
+    let mut harness = harness(Ok(()));
+    harness
+        .journal
+        .append(managed_record("tx-1"))
+        .expect("managed record is seeded");
+
+    let outcome = harness.session.preview_restore_all();
+
+    let CommandOutcome::Completed(preview) = outcome else {
+        panic!("expected a completed restore all preview");
+    };
+    assert_eq!(preview.transactions.len(), 1);
+    assert_eq!(preview.transactions[0].transaction_id.as_str(), "tx-1");
+    assert_eq!(harness.script.log.read().starts, 0);
+    assert_eq!(harness.script.log.read().frames.len(), 0);
+}
+
+#[test]
+fn restore_all_consent_must_match_the_reviewed_preview_before_the_worker_is_contacted() {
+    let mut harness = harness(Ok(()));
+    harness
+        .journal
+        .append(managed_record("tx-1"))
+        .expect("managed record is seeded");
+    let CommandOutcome::Completed(preview) = harness.session.preview_restore_all() else {
+        panic!("expected a completed restore all preview");
+    };
+
+    let missing = harness.session.restore_all_managed_changes(
+        &preview.id,
+        &[TransactionId::parse("tx-other").expect("transaction id is valid")],
+    );
+    let stale = harness.session.restore_all_managed_changes(
+        &PreviewId::parse("preview-99").expect("preview id is valid"),
+        &[TransactionId::parse("tx-1").expect("transaction id is valid")],
+    );
+
+    assert_eq!(
+        missing,
+        UiOutcome::Refused(Refusal::RestoreAllConsentMismatch)
+    );
+    assert_eq!(
+        stale,
+        UiOutcome::Refused(Refusal::RestorePreviewNotCurrent {
+            preview_id: "preview-99".to_owned()
+        })
+    );
+    assert_eq!(harness.script.log.read().starts, 0);
+}
+
+#[test]
+fn restore_all_sends_the_reviewed_set_to_the_worker_with_the_fresh_preview_id() {
+    let mut harness = harness(Ok(()));
+    harness
+        .journal
+        .append(managed_record("tx-1"))
+        .expect("managed record is seeded");
+    let CommandOutcome::Completed(reviewed) = harness.session.preview_restore_all() else {
+        panic!("expected a completed restore all preview");
+    };
+    let mut fresh = reviewed.clone();
+    fresh.id = PreviewId::parse("preview-9").expect("preview id is valid");
+    let change = VerifiedChange {
+        transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
+        action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+        operation: OperationSnapshot::Service {
+            state: FakeAdapter::running(),
+        },
+    };
+    let report = RestoreAllReport {
+        items: vec![RestoreAllItem {
+            transaction_id: change.transaction_id.clone(),
+            action_id: change.action_id.clone(),
+            result: RestoreAllItemResult::Restored(change),
+        }],
+        complete: true,
+        recovery: None,
+    };
+    harness.script.push(
+        optimi_ipc::encode_response(&Response {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 1,
+            body: ResponseBody::RestoreAllPreview(CommandOutcome::Completed(fresh)),
+        })
+        .expect("preview response encodes"),
+    );
+    harness.script.push(
+        optimi_ipc::encode_response(&Response {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 2,
+            body: ResponseBody::RestoreAllManagedChanges(CommandOutcome::Completed(report.clone())),
+        })
+        .expect("report response encodes"),
+    );
+    let transaction_id = TransactionId::parse("tx-1").expect("transaction id is valid");
+
+    let outcome = harness
+        .session
+        .restore_all_managed_changes(&reviewed.id, std::slice::from_ref(&transaction_id));
+
+    assert_eq!(outcome, UiOutcome::Completed(report));
+    let commands = harness.script.log.commands();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0], Command::PreviewRestoreAll);
+    assert_eq!(
+        commands[1],
+        Command::RestoreAllManagedChanges(optimi_domain::command::RestoreAllConsent {
+            preview_id: PreviewId::parse("preview-9").expect("preview id is valid"),
+            transaction_ids: vec![transaction_id],
+            purpose: optimi_domain::command::RestorePurpose::UserRequested,
+        })
+    );
+    assert_eq!(harness.writes.load(Ordering::SeqCst), 0);
 }

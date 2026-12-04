@@ -620,3 +620,82 @@ fn a_preview_id_cannot_be_swapped_into_consent_on_the_wire() {
         CommandOutcome::Refused(optimi_domain::command::Refusal::ConsentMismatch)
     );
 }
+
+#[test]
+fn restore_all_managed_changes_reviews_the_worker_preview_and_sends_exact_consent() {
+    let reviewed = support::restore_all_preview("preview-1");
+    let fresh = support::restore_all_preview("preview-9");
+    let consent = support::restore_all_consent(&fresh);
+    let report = support::restore_all_report();
+    let transport = FakeTransport::new(Ok(()))
+        .with_reply(support::response_frame(
+            ResponseBody::RestoreAllPreview(CommandOutcome::Completed(fresh)),
+            1,
+        ))
+        .with_reply(support::response_frame(
+            ResponseBody::RestoreAllManagedChanges(CommandOutcome::Completed(report.clone())),
+            2,
+        ));
+    let log = transport.log.clone();
+    let mut client = WorkerClient::new(transport);
+
+    let outcome = client
+        .restore_all_managed_changes_reviewed(&reviewed)
+        .expect("the worker restores the reviewed managed changes");
+
+    assert_eq!(outcome, CommandOutcome::Completed(report));
+    assert_eq!(
+        log.commands(),
+        vec![
+            Command::PreviewRestoreAll,
+            Command::RestoreAllManagedChanges(consent)
+        ]
+    );
+}
+
+#[test]
+fn restore_all_does_not_send_consent_when_the_worker_preview_changed() {
+    let reviewed = support::restore_all_preview("preview-1");
+    let mut changed = support::restore_all_preview("preview-9");
+    changed.transactions[0].observed = optimi_domain::model::Observation::observed(
+        optimi_domain::model::OperationSnapshot::Service {
+            state: support::running(),
+        },
+    );
+    let transport = FakeTransport::new(Ok(())).with_reply(support::response_frame(
+        ResponseBody::RestoreAllPreview(CommandOutcome::Completed(changed)),
+        1,
+    ));
+    let log = transport.log.clone();
+    let mut client = WorkerClient::new(transport);
+
+    let outcome = client
+        .restore_all_managed_changes_reviewed(&reviewed)
+        .expect("a stale restore preview is a refusal, not a transport failure");
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Refused(optimi_domain::command::Refusal::PreviewStateChanged {
+            preview_id: reviewed.id.to_string()
+        })
+    );
+    assert_eq!(log.commands(), vec![Command::PreviewRestoreAll]);
+}
+
+#[test]
+fn pending_recovery_uses_its_own_command_and_report() {
+    let report = support::recovery_report();
+    let transport = FakeTransport::new(Ok(())).with_reply(support::response_frame(
+        ResponseBody::RecoverPendingTransactions(CommandOutcome::Completed(report.clone())),
+        1,
+    ));
+    let log = transport.log.clone();
+    let mut client = WorkerClient::new(transport);
+
+    let outcome = client
+        .recover_pending_transactions()
+        .expect("pending recovery replies");
+
+    assert_eq!(outcome, CommandOutcome::Completed(report));
+    assert_eq!(log.commands(), vec![Command::RecoverPendingTransactions]);
+}

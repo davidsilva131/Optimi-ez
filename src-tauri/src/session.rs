@@ -1,7 +1,7 @@
 use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::command::{
     AbandonedTransaction, ActionConsent, CommandFailure, CommandOutcome, Consent, DomainService,
-    RecoveryStatus, Refusal, RestoreReport,
+    RecoveryReport, RecoveryStatus, Refusal, RestoreAllPreview, RestoreAllReport,
 };
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, JournalStore};
@@ -48,7 +48,13 @@ pub trait WorkerGateway: Send {
         transaction_id: &TransactionId,
         confirmed_build: Option<u32>,
     ) -> Result<CommandOutcome<VerifiedChange>, WorkerError>;
-    fn restore_all(&mut self) -> Result<CommandOutcome<RestoreReport>, WorkerError>;
+    fn restore_all_managed_changes(
+        &mut self,
+        reviewed: &RestoreAllPreview,
+    ) -> Result<CommandOutcome<RestoreAllReport>, WorkerError>;
+    fn recover_pending_transactions(
+        &mut self,
+    ) -> Result<CommandOutcome<RecoveryReport>, WorkerError>;
     fn abandon(
         &mut self,
         transaction_id: &TransactionId,
@@ -86,8 +92,17 @@ impl<T: WorkerTransport> WorkerGateway for WorkerClient<T> {
         WorkerClient::restore(self, transaction_id, confirmed_build)
     }
 
-    fn restore_all(&mut self) -> Result<CommandOutcome<RestoreReport>, WorkerError> {
-        WorkerClient::restore_all(self)
+    fn restore_all_managed_changes(
+        &mut self,
+        reviewed: &RestoreAllPreview,
+    ) -> Result<CommandOutcome<RestoreAllReport>, WorkerError> {
+        self.restore_all_managed_changes_reviewed(reviewed)
+    }
+
+    fn recover_pending_transactions(
+        &mut self,
+    ) -> Result<CommandOutcome<RecoveryReport>, WorkerError> {
+        WorkerClient::recover_pending_transactions(self)
     }
 
     fn abandon(
@@ -111,6 +126,7 @@ pub struct Session<A: SystemAdapter, J: JournalStore, W: WorkerGateway> {
     reads: DomainService<A, J>,
     worker: W,
     last_preview: Option<Preview>,
+    last_restore_preview: Option<RestoreAllPreview>,
 }
 
 impl<A: SystemAdapter, J: JournalStore, W: WorkerGateway> Session<A, J, W> {
@@ -119,6 +135,7 @@ impl<A: SystemAdapter, J: JournalStore, W: WorkerGateway> Session<A, J, W> {
             reads: DomainService::new(adapter, journal),
             worker,
             last_preview: None,
+            last_restore_preview: None,
         }
     }
 
@@ -212,8 +229,45 @@ impl<A: SystemAdapter, J: JournalStore, W: WorkerGateway> Session<A, J, W> {
         worker_outcome(self.worker.restore(transaction_id, confirmed_build))
     }
 
-    pub fn restore_all(&mut self) -> UiOutcome<RestoreReport> {
-        worker_outcome(self.worker.restore_all())
+    pub fn preview_restore_all(&mut self) -> CommandOutcome<RestoreAllPreview> {
+        let outcome = self.reads.preview_restore_all();
+        if let CommandOutcome::Completed(preview) = &outcome {
+            self.last_restore_preview = Some(preview.clone());
+        }
+        outcome
+    }
+
+    pub fn restore_all_managed_changes(
+        &mut self,
+        preview_id: &PreviewId,
+        transaction_ids: &[TransactionId],
+    ) -> UiOutcome<RestoreAllReport> {
+        let reviewed = match self
+            .last_restore_preview
+            .as_ref()
+            .filter(|preview| &preview.id == preview_id)
+            .cloned()
+        {
+            Some(preview) => preview,
+            None => {
+                return UiOutcome::Refused(Refusal::RestorePreviewNotCurrent {
+                    preview_id: preview_id.to_string(),
+                });
+            }
+        };
+        let expected: Vec<TransactionId> = reviewed
+            .transactions
+            .iter()
+            .map(|transaction| transaction.transaction_id.clone())
+            .collect();
+        if expected != transaction_ids {
+            return UiOutcome::Refused(Refusal::RestoreAllConsentMismatch);
+        }
+        worker_outcome(self.worker.restore_all_managed_changes(&reviewed))
+    }
+
+    pub fn recover_pending_transactions(&mut self) -> UiOutcome<RecoveryReport> {
+        worker_outcome(self.worker.recover_pending_transactions())
     }
 
     pub fn abandon(

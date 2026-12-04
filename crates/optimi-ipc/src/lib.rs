@@ -1,7 +1,8 @@
 use std::io::{Read, Write};
 
 use optimi_domain::command::{
-    AbandonedTransaction, CommandOutcome, Consent, RecoveryStatus, RestoreReport,
+    AbandonedTransaction, CommandOutcome, Consent, RecoveryReport, RecoveryStatus,
+    RestoreAllConsent, RestoreAllPreview, RestoreAllReport,
 };
 use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
@@ -15,7 +16,7 @@ pub mod identity;
 #[cfg(windows)]
 pub mod pipe;
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub const FRAME_LENGTH_BYTES: usize = 4;
 pub const PIPE_NAME_PREFIX: &str = "optimi-ez-worker-";
@@ -37,7 +38,9 @@ pub enum Command {
     Apply(ApplyRequest),
     Undo(UndoRequest),
     RestoreTransaction(RestoreTransactionRequest),
-    RestoreAll,
+    PreviewRestoreAll,
+    RecoverPendingTransactions,
+    RestoreAllManagedChanges(RestoreAllConsent),
     Abandon(AbandonRequest),
     RecoveryStatus,
     ClearHistory,
@@ -98,7 +101,9 @@ pub enum ResponseBody {
     Apply(CommandOutcome<VerifiedChange>),
     Undo(CommandOutcome<VerifiedChange>),
     Restore(CommandOutcome<VerifiedChange>),
-    RestoreAll(CommandOutcome<RestoreReport>),
+    RestoreAllPreview(CommandOutcome<RestoreAllPreview>),
+    RecoverPendingTransactions(CommandOutcome<RecoveryReport>),
+    RestoreAllManagedChanges(CommandOutcome<RestoreAllReport>),
     Abandon(CommandOutcome<AbandonedTransaction>),
     RecoveryStatus(CommandOutcome<RecoveryStatus>),
     ClearHistory(CommandOutcome<ClearedHistory>),

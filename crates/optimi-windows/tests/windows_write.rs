@@ -215,7 +215,7 @@ impl Drop for RestoreOnExit {
                 let _ = domain.undo(&transaction_id);
             }
             None => {
-                let _ = domain.restore_all();
+                let _ = domain.recover_pending_transactions();
             }
         }
     }
