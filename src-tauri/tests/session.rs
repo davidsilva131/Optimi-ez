@@ -56,7 +56,7 @@ impl JournalStore for SharedJournal {
     fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError> {
         let mut records = self.read();
         let before = records.len();
-        records.retain(|record| !record.state.is_terminal());
+        records.retain(|record| !record.state.is_disposable_history());
         let retained = records.len();
         Ok(ClearedHistory {
             removed: before - retained,

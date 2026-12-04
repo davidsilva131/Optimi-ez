@@ -2,11 +2,15 @@ use optimi_domain::catalog::Catalog;
 use optimi_domain::command::{
     Refusal, RestoreDiff, RestoreFieldDiff, RestoreFieldStatus, RestorePlan,
 };
-use optimi_domain::id::{ActionId, TransactionId};
-use optimi_domain::journal::ClearedHistory;
+use optimi_domain::id::{ActionId, ProfileId, ProfileRunId, TransactionId};
+use optimi_domain::journal::{ClearedHistory, JournalOperation, JournalRecord};
 use optimi_domain::model::{
     Gate, Observation, OperationSnapshot, PrinterPresence, ReadFailure, ServiceRunState,
-    ServiceStartType, ServiceState, VerifiedChange, WindowsProductType, WindowsVersion,
+    ServiceSnapshot, ServiceStartType, ServiceState, VerifiedChange, WindowsIdentity,
+    WindowsProductType, WindowsVersion,
+};
+use optimi_domain::profile_run::{
+    ProfileRun, ProfileRunOrigin, ProfileRunPhase, ProfileSelectionSnapshot,
 };
 use serde_json::json;
 
@@ -214,4 +218,96 @@ fn cleared_history_reports_removed_and_retained_counts() {
         .expect("cleared history serializes"),
         json!({ "removed": 3, "retained": 2 })
     );
+}
+
+#[test]
+fn profile_run_serializes_its_selection_phase_and_actions() {
+    let selection = ProfileSelectionSnapshot {
+        profile_id: ProfileId::parse("competitive").expect("profile id is valid"),
+        catalog_version: "test-catalog".to_owned(),
+        action_ids: vec![ActionId::parse("diagtrack-privacy").expect("action id is valid")],
+    };
+    let run = ProfileRun::create(
+        ProfileRunId::parse("run-1").expect("profile run id is valid"),
+        &selection,
+        WindowsIdentity {
+            account: "player".to_owned(),
+            domain: Some("TEST".to_owned()),
+        },
+        ProfileRunOrigin::DirectApply,
+        ProfileRunPhase::Applying,
+    );
+
+    assert_eq!(
+        serde_json::to_value(&run).expect("profile run serializes"),
+        json!({
+            "id": "run-1",
+            "profile_id": "competitive",
+            "catalog_version": "test-catalog",
+            "actions": [{
+                "action_id": "diagtrack-privacy",
+                "result": null,
+                "transaction_id": null
+            }],
+            "initiating_identity": { "account": "player", "domain": "TEST" },
+            "origin": { "kind": "direct_apply" },
+            "phase": "applying"
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(ProfileRunOrigin::SwitchFrom {
+            source_run_id: ProfileRunId::parse("run-0").expect("profile run id is valid"),
+        })
+        .expect("switch origin serializes"),
+        json!({ "kind": "switch_from", "source_run_id": "run-0" })
+    );
+}
+
+#[test]
+fn a_journal_record_carries_its_optional_profile_run_id() {
+    let mut record = JournalRecord {
+        transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
+        profile_run_id: None,
+        action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+        windows_version: WindowsVersion {
+            major: 10,
+            minor: 0,
+            build: 22631,
+            product_type: WindowsProductType::Workstation,
+        },
+        interactive_identity: WindowsIdentity {
+            account: "player".to_owned(),
+            domain: Some("TEST".to_owned()),
+        },
+        state: optimi_domain::journal::TransactionState::Verified,
+        operation: JournalOperation::Service {
+            service: "DiagTrack".to_owned(),
+            snapshot: ServiceSnapshot {
+                service: "DiagTrack".to_owned(),
+                existed: true,
+                state: Some(ServiceState {
+                    run_state: ServiceRunState::Running,
+                    start_type: ServiceStartType::Automatic,
+                    delayed_start: true,
+                }),
+            },
+            target: ServiceState {
+                run_state: ServiceRunState::Stopped,
+                start_type: ServiceStartType::Disabled,
+                delayed_start: false,
+            },
+            observed: Observation::observed(ServiceState {
+                run_state: ServiceRunState::Stopped,
+                start_type: ServiceStartType::Disabled,
+                delayed_start: false,
+            }),
+        },
+    };
+
+    let legacy = serde_json::to_value(&record).expect("legacy record serializes");
+    assert!(legacy.get("profile_run_id").is_none());
+
+    record.profile_run_id = Some(ProfileRunId::parse("run-1").expect("profile run id is valid"));
+    let owned = serde_json::to_value(&record).expect("owned record serializes");
+    assert_eq!(owned["profile_run_id"], "run-1");
 }

@@ -9,14 +9,16 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Sha256;
 
-use crate::id::{ActionId, TransactionId};
+use crate::id::{ActionId, ProfileRunId, TransactionId};
 use crate::model::{
     Observation, Operation, OperationSnapshot, ServiceSnapshot, ServiceState, WindowsIdentity,
     WindowsVersion,
 };
+use crate::profile_run::{ProfileRun, ProfileRunPhase};
 use crate::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 
 const RECORD_MAC_DOMAIN: &[u8] = b"optimi-journal-record-v1";
+const PROFILE_RUN_MAC_DOMAIN: &[u8] = b"optimi-journal-profile-run-v1";
 const HASH_LENGTH: usize = 32;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -58,6 +60,10 @@ impl TransactionState {
 
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Verified | Self::Restored | Self::Abandoned)
+    }
+
+    pub fn is_disposable_history(&self) -> bool {
+        matches!(self, Self::Restored | Self::Abandoned)
     }
 }
 
@@ -161,6 +167,7 @@ impl JournalOperation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalRecord {
     pub transaction_id: TransactionId,
+    pub profile_run_id: Option<ProfileRunId>,
     pub action_id: ActionId,
     pub windows_version: WindowsVersion,
     pub interactive_identity: WindowsIdentity,
@@ -172,6 +179,8 @@ pub struct JournalRecord {
 #[serde(deny_unknown_fields)]
 struct ServiceRecordWire {
     transaction_id: TransactionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_run_id: Option<ProfileRunId>,
     action_id: ActionId,
     service: String,
     snapshot: ServiceSnapshot,
@@ -186,6 +195,8 @@ struct ServiceRecordWire {
 #[serde(deny_unknown_fields)]
 struct RegistryRecordWire {
     transaction_id: TransactionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_run_id: Option<ProfileRunId>,
     action_id: ActionId,
     setting_id: RegistrySettingId,
     snapshot: RegistrySnapshot,
@@ -216,6 +227,7 @@ impl Serialize for JournalRecord {
                 observed,
             } => ServiceRecordWire {
                 transaction_id: self.transaction_id.clone(),
+                profile_run_id: self.profile_run_id.clone(),
                 action_id: self.action_id.clone(),
                 service: service.clone(),
                 snapshot: snapshot.clone(),
@@ -233,6 +245,7 @@ impl Serialize for JournalRecord {
                 observed,
             } => RegistryRecordWire {
                 transaction_id: self.transaction_id.clone(),
+                profile_run_id: self.profile_run_id.clone(),
                 action_id: self.action_id.clone(),
                 setting_id: *setting,
                 snapshot: snapshot.clone(),
@@ -255,6 +268,7 @@ impl<'de> Deserialize<'de> for JournalRecord {
         Ok(match JournalWire::deserialize(deserializer)? {
             JournalWire::Service(record) => Self {
                 transaction_id: record.transaction_id,
+                profile_run_id: record.profile_run_id,
                 action_id: record.action_id,
                 windows_version: record.windows_version,
                 interactive_identity: record.interactive_identity,
@@ -268,6 +282,7 @@ impl<'de> Deserialize<'de> for JournalRecord {
             },
             JournalWire::Registry(record) => Self {
                 transaction_id: record.transaction_id,
+                profile_run_id: record.profile_run_id,
                 action_id: record.action_id,
                 windows_version: record.windows_version,
                 interactive_identity: record.interactive_identity,
@@ -334,6 +349,15 @@ pub trait JournalStore: Send + Sync {
     fn append(&self, record: JournalRecord) -> Result<(), JournalError>;
     fn update(&self, record: JournalRecord) -> Result<(), JournalError>;
     fn records(&self) -> Result<Vec<JournalRecord>, JournalError>;
+    fn profile_runs(&self) -> Result<Vec<ProfileRun>, JournalError> {
+        Ok(Vec::new())
+    }
+    fn append_profile_run(&self, _: ProfileRun) -> Result<(), JournalError> {
+        Err(JournalError::ReadOnly)
+    }
+    fn update_profile_run(&self, _: ProfileRun) -> Result<(), JournalError> {
+        Err(JournalError::ReadOnly)
+    }
     fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError>;
     fn lock_exclusive(&self) -> Result<JournalLock<'_>, JournalError> {
         Ok(JournalLock::unlocked())
@@ -342,12 +366,14 @@ pub trait JournalStore: Send + Sync {
 
 pub struct MemoryJournal {
     records: Mutex<Vec<JournalRecord>>,
+    profile_runs: Mutex<Vec<ProfileRun>>,
 }
 
 impl MemoryJournal {
     pub fn new() -> Self {
         Self {
             records: Mutex::new(Vec::new()),
+            profile_runs: Mutex::new(Vec::new()),
         }
     }
 }
@@ -380,15 +406,33 @@ impl JournalStore for MemoryJournal {
         Ok(lock(&self.records).clone())
     }
 
+    fn profile_runs(&self) -> Result<Vec<ProfileRun>, JournalError> {
+        Ok(lock(&self.profile_runs).clone())
+    }
+
+    fn append_profile_run(&self, run: ProfileRun) -> Result<(), JournalError> {
+        lock(&self.profile_runs).push(run);
+        Ok(())
+    }
+
+    fn update_profile_run(&self, run: ProfileRun) -> Result<(), JournalError> {
+        let mut runs = lock(&self.profile_runs);
+        let Some(existing) = runs.iter_mut().find(|existing| existing.id == run.id) else {
+            return Err(JournalError::MissingRecord);
+        };
+        *existing = run;
+        Ok(())
+    }
+
     fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError> {
         let mut records = lock(&self.records);
         let before = records.len();
-        records.retain(|record| !record.state.is_terminal());
+        records.retain(|record| !record.state.is_disposable_history());
         let retained = records.len();
-        Ok(ClearedHistory {
-            removed: before - retained,
-            retained,
-        })
+        let removed = before - retained;
+        lock(&self.profile_runs)
+            .retain(|run| run.phase != ProfileRunPhase::Restored || is_referenced(run, &records));
+        Ok(ClearedHistory { removed, retained })
     }
 }
 
@@ -397,6 +441,20 @@ impl JournalStore for MemoryJournal {
 struct StoredRecord {
     record: JournalRecord,
     mac: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredProfileRun {
+    profile_run: ProfileRun,
+    mac: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredEntry {
+    Record(StoredRecord),
+    ProfileRun(StoredProfileRun),
 }
 
 pub struct FileJournal {
@@ -414,15 +472,25 @@ impl FileJournal {
         }
     }
 
-    fn read(&self) -> Result<Vec<JournalRecord>, JournalError> {
-        read_signed_records(&self.path, &self.key)
+    fn read(&self) -> Result<(Vec<JournalRecord>, Vec<ProfileRun>), JournalError> {
+        read_signed_entries(&self.path, &self.key)
     }
 
-    fn write(&self, records: &[JournalRecord]) -> Result<(), JournalError> {
-        let stored: Vec<StoredRecord> = records
+    fn write(
+        &self,
+        records: &[JournalRecord],
+        profile_runs: &[ProfileRun],
+    ) -> Result<(), JournalError> {
+        let mut stored: Vec<StoredEntry> = records
             .iter()
-            .map(|record| sign_record(&self.key, record))
+            .map(|record| sign_record(&self.key, record).map(StoredEntry::Record))
             .collect::<Result<_, _>>()?;
+        stored.extend(
+            profile_runs
+                .iter()
+                .map(|run| sign_profile_run(&self.key, run).map(StoredEntry::ProfileRun))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
         let data = serde_json::to_vec_pretty(&stored).map_err(|_| JournalError::Corrupt)?;
         let temporary = self.path.with_extension("tmp");
         let mut file = std::fs::File::create(&temporary).map_err(|_| JournalError::Io)?;
@@ -460,7 +528,11 @@ impl JournalStore for ReadOnlyJournal {
     }
 
     fn records(&self) -> Result<Vec<JournalRecord>, JournalError> {
-        read_display_records(&self.path)
+        Ok(read_display_entries(&self.path)?.0)
+    }
+
+    fn profile_runs(&self) -> Result<Vec<ProfileRun>, JournalError> {
+        Ok(read_display_entries(&self.path)?.1)
     }
 
     fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError> {
@@ -472,21 +544,36 @@ impl JournalStore for ReadOnlyJournal {
     }
 }
 
-fn read_signed_records(path: &Path, key: &JournalKey) -> Result<Vec<JournalRecord>, JournalError> {
-    read_stored_records(path)?
-        .into_iter()
-        .map(|stored| verify_record(key, stored))
-        .collect()
+fn read_signed_entries(
+    path: &Path,
+    key: &JournalKey,
+) -> Result<(Vec<JournalRecord>, Vec<ProfileRun>), JournalError> {
+    let mut records = Vec::new();
+    let mut profile_runs = Vec::new();
+    for entry in read_stored_entries(path)? {
+        match entry {
+            StoredEntry::Record(stored) => records.push(verify_record(key, stored)?),
+            StoredEntry::ProfileRun(stored) => profile_runs.push(verify_profile_run(key, stored)?),
+        }
+    }
+    Ok((records, profile_runs))
 }
 
-fn read_display_records(path: &Path) -> Result<Vec<JournalRecord>, JournalError> {
-    Ok(read_stored_records(path)?
-        .into_iter()
-        .map(|stored| stored.record)
-        .collect())
+fn read_display_entries(
+    path: &Path,
+) -> Result<(Vec<JournalRecord>, Vec<ProfileRun>), JournalError> {
+    let mut records = Vec::new();
+    let mut profile_runs = Vec::new();
+    for entry in read_stored_entries(path)? {
+        match entry {
+            StoredEntry::Record(stored) => records.push(stored.record),
+            StoredEntry::ProfileRun(stored) => profile_runs.push(stored.profile_run),
+        }
+    }
+    Ok((records, profile_runs))
 }
 
-fn read_stored_records(path: &Path) -> Result<Vec<StoredRecord>, JournalError> {
+fn read_stored_entries(path: &Path) -> Result<Vec<StoredEntry>, JournalError> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|_| JournalError::Corrupt),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -514,6 +601,31 @@ fn verify_record(key: &JournalKey, stored: StoredRecord) -> Result<JournalRecord
         .verify_slice(&presented)
         .map_err(|_| JournalError::Corrupt)?;
     Ok(stored.record)
+}
+
+fn sign_profile_run(key: &JournalKey, run: &ProfileRun) -> Result<StoredProfileRun, JournalError> {
+    let mut mac = key.hmac()?;
+    mac.update(PROFILE_RUN_MAC_DOMAIN);
+    mac.update(&serde_json::to_vec(run).map_err(|_| JournalError::Corrupt)?);
+    Ok(StoredProfileRun {
+        profile_run: run.clone(),
+        mac: Some(to_hex(&mac.finalize().into_bytes())),
+    })
+}
+
+fn verify_profile_run(
+    key: &JournalKey,
+    stored: StoredProfileRun,
+) -> Result<ProfileRun, JournalError> {
+    let mac = stored.mac.as_deref().ok_or(JournalError::Corrupt)?;
+    let presented = from_hex(mac).ok_or(JournalError::Corrupt)?;
+    let mut expected = key.hmac()?;
+    expected.update(PROFILE_RUN_MAC_DOMAIN);
+    expected.update(&serde_json::to_vec(&stored.profile_run).map_err(|_| JournalError::Corrupt)?);
+    expected
+        .verify_slice(&presented)
+        .map_err(|_| JournalError::Corrupt)?;
+    Ok(stored.profile_run)
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -552,14 +664,14 @@ fn hex_digit(value: u8) -> Option<u8> {
 impl JournalStore for FileJournal {
     fn append(&self, record: JournalRecord) -> Result<(), JournalError> {
         let _guard = lock(&self.lock);
-        let mut records = self.read()?;
+        let (mut records, profile_runs) = self.read()?;
         records.push(record);
-        self.write(&records)
+        self.write(&records, &profile_runs)
     }
 
     fn update(&self, record: JournalRecord) -> Result<(), JournalError> {
         let _guard = lock(&self.lock);
-        let mut records = self.read()?;
+        let (mut records, profile_runs) = self.read()?;
         let Some(existing) = records
             .iter_mut()
             .find(|existing| existing.transaction_id == record.transaction_id)
@@ -567,26 +679,56 @@ impl JournalStore for FileJournal {
             return Err(JournalError::MissingRecord);
         };
         *existing = record;
-        self.write(&records)
+        self.write(&records, &profile_runs)
     }
 
     fn records(&self) -> Result<Vec<JournalRecord>, JournalError> {
         let _guard = lock(&self.lock);
-        self.read()
+        Ok(self.read()?.0)
+    }
+
+    fn profile_runs(&self) -> Result<Vec<ProfileRun>, JournalError> {
+        let _guard = lock(&self.lock);
+        Ok(self.read()?.1)
+    }
+
+    fn append_profile_run(&self, run: ProfileRun) -> Result<(), JournalError> {
+        let _guard = lock(&self.lock);
+        let (records, mut profile_runs) = self.read()?;
+        profile_runs.push(run);
+        self.write(&records, &profile_runs)
+    }
+
+    fn update_profile_run(&self, run: ProfileRun) -> Result<(), JournalError> {
+        let _guard = lock(&self.lock);
+        let (records, mut profile_runs) = self.read()?;
+        let Some(existing) = profile_runs
+            .iter_mut()
+            .find(|existing| existing.id == run.id)
+        else {
+            return Err(JournalError::MissingRecord);
+        };
+        *existing = run;
+        self.write(&records, &profile_runs)
     }
 
     fn clear_terminal_history(&self) -> Result<ClearedHistory, JournalError> {
         let _guard = lock(&self.lock);
-        let records = self.read()?;
+        let (records, runs) = self.read()?;
+        let run_count = runs.len();
         let before = records.len();
         let remaining: Vec<JournalRecord> = records
             .into_iter()
-            .filter(|record| !record.state.is_terminal())
+            .filter(|record| !record.state.is_disposable_history())
             .collect();
         let retained = remaining.len();
         let removed = before - retained;
-        if removed > 0 {
-            self.write(&remaining)?;
+        let retained_runs: Vec<ProfileRun> = runs
+            .into_iter()
+            .filter(|run| run.phase != ProfileRunPhase::Restored || is_referenced(run, &remaining))
+            .collect();
+        if removed > 0 || retained_runs.len() != run_count {
+            self.write(&remaining, &retained_runs)?;
         }
         Ok(ClearedHistory { removed, retained })
     }
@@ -627,6 +769,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn is_referenced(run: &ProfileRun, records: &[JournalRecord]) -> bool {
+    records
+        .iter()
+        .any(|record| record.profile_run_id.as_ref() == Some(&run.id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,6 +783,7 @@ mod tests {
     fn sample_record() -> JournalRecord {
         JournalRecord {
             transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
+            profile_run_id: None,
             action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
             windows_version: WindowsVersion {
                 major: 10,
@@ -696,36 +845,46 @@ mod tests {
     }
 
     #[test]
-    fn memory_journal_clears_only_terminal_records() {
+    fn memory_journal_clears_only_disposable_history() {
         let journal = MemoryJournal::new();
         let mut verified = sample_record();
         verified.state = TransactionState::Verified;
         let mut pending = sample_record();
         pending.transaction_id = TransactionId::parse("tx-2").expect("transaction id is valid");
         pending.state = TransactionState::Restoring;
+        let mut restored = sample_record();
+        restored.transaction_id = TransactionId::parse("tx-3").expect("transaction id is valid");
+        restored.state = TransactionState::Restored;
+        let mut abandoned = sample_record();
+        abandoned.transaction_id = TransactionId::parse("tx-4").expect("transaction id is valid");
+        abandoned.state = TransactionState::Abandoned;
         journal.append(verified).expect("verified record appends");
         journal.append(pending).expect("pending record appends");
+        journal.append(restored).expect("restored record appends");
+        journal.append(abandoned).expect("abandoned record appends");
 
         let cleared = journal
             .clear_terminal_history()
-            .expect("terminal history clears");
+            .expect("disposable history clears");
 
         assert_eq!(
             cleared,
             ClearedHistory {
-                removed: 1,
-                retained: 1
+                removed: 2,
+                retained: 2
             }
         );
         let records = journal.records().expect("journal reads");
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].state, TransactionState::Restoring);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].state, TransactionState::Verified);
+        assert_eq!(records[1].state, TransactionState::Restoring);
     }
 
     #[test]
     fn registry_records_round_trip_exact_native_bytes() {
         let record = JournalRecord {
             transaction_id: TransactionId::parse("tx-2").expect("transaction id is valid"),
+            profile_run_id: None,
             action_id: ActionId::parse("registry-fixture").expect("action id is valid"),
             windows_version: WindowsVersion {
                 major: 10,
@@ -764,6 +923,7 @@ mod tests {
         let journal = FileJournal::new(&path, key());
         let record = JournalRecord {
             transaction_id: TransactionId::parse("tx-3").expect("transaction id is valid"),
+            profile_run_id: None,
             action_id: ActionId::parse("registry-fixture").expect("action id is valid"),
             windows_version: WindowsVersion {
                 major: 10,
