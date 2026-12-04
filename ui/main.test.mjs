@@ -35,7 +35,14 @@ const elementIds = [
   "custom-profile-status",
   "custom-profile-list",
   "custom-profile-export",
-  "custom-profile-download"
+  "custom-profile-download",
+  "profile-run-status",
+  "profile-run-actions",
+  "profile-run-continue",
+  "profile-run-restore-all",
+  "switch-preview",
+  "switch-commit",
+  "switch-status"
 ];
 
 class FakeElement {
@@ -1638,4 +1645,394 @@ test("english and spanish dictionaries carry the same keys and placeholders", as
     assert.ok(es[key].length > 0, key);
     assert.deepEqual(placeholders(en[key]), placeholders(es[key]), key);
   });
+});
+
+
+function restorePreviewFixture(overrides = {}) {
+  return {
+    id: "preview-9",
+    transactions: [
+      {
+        transaction_id: "tx-1",
+        action_id: "diagtrack-privacy",
+        snapshot: {
+          kind: "service",
+          state: { run_state: "running", start_type: "automatic", delayed_start: true }
+        },
+        observed: {
+          state: "observed",
+          value: {
+            kind: "service",
+            state: { run_state: "stopped", start_type: "disabled", delayed_start: false }
+          }
+        },
+        status: "ready"
+      }
+    ],
+    ...overrides
+  };
+}
+
+function machineFixture({ run = null, switchInfo = null, managed = [] } = {}) {
+  return {
+    run,
+    managed_transactions: managed,
+    legacy_managed_changes: [],
+    switch: switchInfo,
+    blocker: null,
+    writes_permitted: true
+  };
+}
+
+function runFixture({ id = "run-1", profileId = "competitive", phase = "active", result = null } = {}) {
+  return {
+    id,
+    profile_id: profileId,
+    catalog_version: "0.1",
+    actions: [
+      {
+        action_id: "diagtrack-privacy",
+        result,
+        transaction_id: result === "verified" ? "tx-1" : null
+      }
+    ],
+    initiating_identity: { account: "david", domain: null },
+    origin: { kind: "direct_apply" },
+    phase
+  };
+}
+
+function switchMachineFixture({ targetPhase = "applying_target", targetResult = null } = {}) {
+  return machineFixture({
+    managed: [],
+    switchInfo: {
+      source_run: runFixture({ phase: "restored", result: "restored" }),
+      target_run: {
+        id: "run-2",
+        profile_id: "story",
+        catalog_version: "0.1",
+        actions: [
+          {
+            action_id: "diagtrack-privacy",
+            result: targetResult,
+            transaction_id: targetResult === "verified" ? "tx-2" : null
+          }
+        ],
+        initiating_identity: { account: "david", domain: null },
+        origin: { kind: "switch_from", source_run_id: "run-1" },
+        phase: targetPhase
+      },
+      source_pending: [],
+      target_pending: targetResult ? [] : ["diagtrack-privacy"]
+    }
+  });
+}
+
+function switchReportFixture(overrides = {}) {
+  return {
+    items: [
+      {
+        transaction_id: "tx-1",
+        action_id: "diagtrack-privacy",
+        result: { result: "restored", payload: verifiedChange() }
+      }
+    ],
+    complete: true,
+    recovery: null,
+    switch: {
+      source_run_id: "run-1",
+      target_run_id: "run-2",
+      phase: "applying_target",
+      blocker: null
+    },
+    ...overrides
+  };
+}
+
+test("selecting another profile starts a reviewed switch before any target preview", async () => {
+  let switched = false;
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: (args) => completed(previewFixture({ profile_id: args.profileId })),
+    recovery_status: completed(recoveryStatus({ writesPermitted: true })),
+    profile_status: () =>
+      completed(
+        switched
+          ? switchMachineFixture()
+          : machineFixture({
+              run: runFixture({ result: "verified" }),
+              managed: [
+                {
+                  transaction_id: "tx-1",
+                  action_id: "diagtrack-privacy",
+                  state: "verified"
+                }
+              ]
+            })
+      ),
+    preview_restore_all: completed(restorePreviewFixture()),
+    begin_profile_switch: (args) => {
+      switched = true;
+      return completed(switchReportFixture());
+    },
+    apply_profile_action: completed({
+      result: "verified",
+      payload: verifiedChange({ transaction_id: "tx-2" })
+    })
+  });
+
+  const storyButton = harness.elements
+    .get("profile-selector")
+    .children.find((button) => button.textContent === "Story");
+  storyButton.click();
+  await settle();
+
+  assert.equal(
+    harness.calls.filter(
+      (call) => call.command === "preview_profile" && call.args.profileId === "story"
+    ).length,
+    0,
+    "no target preview is read before the source restoration is reviewed"
+  );
+  assert.equal(harness.elements.get("switch-commit").hidden, false);
+  assert.equal(
+    harness.elements.get("switch-commit").textContent,
+    "Restore 1 change(s) and switch to Story"
+  );
+  assert.equal(
+    harness.elements.get("switch-status").textContent,
+    "Review the 1 managed change(s) that restore Story. No target action starts until all of them are restored and verified."
+  );
+
+  harness.elements.get("switch-commit").click();
+  await settle();
+
+  const beginCall = harness.calls.find((call) => call.command === "begin_profile_switch");
+  assert.deepEqual(Object.keys(beginCall.args).sort(), [
+    "previewId",
+    "profileId",
+    "transactionIds"
+  ]);
+  assert.equal(beginCall.args.profileId, "story");
+  assert.equal(beginCall.args.previewId, "preview-9");
+  assert.deepEqual(beginCall.args.transactionIds, ["tx-1"]);
+  assert.equal(
+    harness.elements.get("status").textContent,
+    "The previous profile was restored and verified. Story can now be applied action by action."
+  );
+  assert.equal(harness.elements.get("apply").disabled, false);
+
+  harness.elements.get("apply").click();
+  await settle();
+
+  const applyCall = harness.calls.find((call) => call.command === "apply_profile_action");
+  assert.equal(applyCall.args.runId, "run-2");
+  assert.equal(applyCall.args.profileId, undefined);
+  assert.equal(applyCall.args.actionId, "diagtrack-privacy");
+  assert.equal(applyCall.args.previewId, "preview-1");
+  assert.equal(applyCall.args.consentPreviewId, "preview-1");
+});
+
+test("a switch that still restores the source blocks apply and blocks another profile", async () => {
+  const restoring = switchMachineFixture({ targetPhase: "restoring_previous" });
+  restoring.switch.source_pending = ["tx-1"];
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: (args) => completed(previewFixture({ profile_id: args.profileId })),
+    recovery_status: completed(recoveryStatus({ writesPermitted: true })),
+    profile_status: completed(restoring),
+    preview_restore_all: completed(restorePreviewFixture())
+  });
+
+  assert.equal(harness.elements.get("apply").disabled, true);
+  assert.equal(
+    harness.elements.get("status").textContent,
+    "The switch to Story is not ready to apply yet. Review the restoration again to continue."
+  );
+  assert.match(
+    harness.elements.get("profile-run-status").textContent,
+    /Restoring the previous profile/
+  );
+  assert.equal(harness.elements.get("profile-run-continue").hidden, false);
+
+  const cs2Button = harness.elements
+    .get("profile-selector")
+    .children.find((button) => button.textContent === "CS2");
+  cs2Button.click();
+  await settle();
+
+  assert.equal(
+    harness.elements.get("status").textContent,
+    "The switch to Story is incomplete. Continue that run or restore all managed changes before selecting another profile."
+  );
+  assert.equal(
+    harness.calls.filter((call) => call.command === "preview_restore_all").length,
+    0
+  );
+
+  harness.elements.get("profile-run-continue").click();
+  await settle();
+
+  assert.equal(
+    harness.calls.filter((call) => call.command === "preview_restore_all").length,
+    1
+  );
+  assert.equal(harness.elements.get("switch-commit").hidden, false);
+});
+
+test("an incomplete target reports the failed action and offers its continuation", async () => {
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: (args) =>
+      completed(
+        previewFixture({
+          profile_id: args.profileId,
+          actions: [
+            applicableActionFixture({
+              disposition: "blocked",
+              reason: "printers_present"
+            })
+          ]
+        })
+      ),
+    recovery_status: completed(recoveryStatus({ writesPermitted: true })),
+    profile_status: completed(switchMachineFixture({ targetResult: "not_applied" })),
+    complete_profile_switch: completed({
+      run_id: "run-2",
+      source_run_id: "run-1",
+      phase: "partial",
+      complete: false,
+      blocker: {
+        kind: "target_action_failed",
+        action_id: "diagtrack-privacy",
+        result: "not_applied"
+      },
+      actions: []
+    })
+  });
+
+  assert.equal(
+    harness.elements.get("status").textContent,
+    "The switch is still Partial: DiagTrack diagnostics (privacy) did not complete: Not applied."
+  );
+  assert.equal(harness.elements.get("apply").disabled, true);
+  assert.equal(harness.elements.get("profile-run-continue").hidden, false);
+  assert.equal(
+    harness.elements.get("profile-run-continue").textContent,
+    "Continue this run"
+  );
+  assert.equal(
+    harness.calls.filter((call) => call.command === "complete_profile_switch").length,
+    1
+  );
+});
+
+
+test("the first applied action starts a profile run and applies through it", async () => {
+  let started = false;
+  let applied = false;
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: completed(previewFixture()),
+    recovery_status: completed(recoveryStatus({ writesPermitted: true })),
+    profile_status: () =>
+      completed(
+        machineFixture({
+          run: started
+            ? runFixture({ phase: applied ? "active" : "applying", result: applied ? "verified" : null })
+            : null
+        })
+      ),
+    begin_profile_run: () => {
+      started = true;
+      return completed(runFixture({ phase: "applying", result: null }));
+    },
+    apply_profile_action: () => {
+      applied = true;
+      return completed({ result: "verified", payload: verifiedChange() });
+    }
+  });
+
+  assert.equal(harness.elements.get("apply").disabled, false);
+  harness.elements.get("apply").click();
+  await settle();
+
+  const beginCall = harness.calls.find((call) => call.command === "begin_profile_run");
+  assert.ok(beginCall, "the first apply starts a run before its transaction");
+  assert.equal(beginCall.args.previewId, "preview-1");
+  const applyCall = harness.calls.find((call) => call.command === "apply_profile_action");
+  assert.equal(applyCall.args.runId, "run-1");
+  assert.equal(applyCall.args.previewId, "preview-1");
+  assert.equal(applyCall.args.actionId, "diagtrack-privacy");
+  assert.equal(
+    harness.calls.filter((call) => call.command === "begin_profile_run").length,
+    1
+  );
+});
+
+
+test("a no-op target action is recorded without a transaction and completes the switch", async () => {
+  let recorded = false;
+  let finished = false;
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: (args) =>
+      completed(
+        args.profileId === "story"
+          ? previewFixture({
+              id: "preview-2",
+              profile_id: "story",
+              actions: [targetServiceActionFixture()]
+            })
+          : previewFixture()
+      ),
+    recovery_status: completed(recoveryStatus({ writesPermitted: true })),
+    profile_status: () =>
+      completed(
+        finished
+          ? machineFixture({
+              run: runFixture({ id: "run-2", profileId: "story", phase: "active", result: "no_op" })
+            })
+          : switchMachineFixture({
+              targetResult: recorded ? "no_op" : null
+            })
+      ),
+    apply_profile_action: (args) => {
+      recorded = true;
+      return completed({
+        result: "no_op",
+        payload: { action_id: args.actionId }
+      });
+    },
+    complete_profile_switch: () => {
+      finished = true;
+      return completed({
+        run_id: "run-2",
+        source_run_id: "run-1",
+        phase: "active",
+        complete: true,
+        blocker: null,
+        actions: []
+      });
+    }
+  });
+
+  const applies = harness.calls.filter((call) => call.command === "apply_profile_action");
+  assert.equal(applies.length, 1);
+  assert.equal(applies[0].args.runId, "run-2");
+  assert.equal(applies[0].args.actionId, "diagtrack-privacy");
+  assert.equal(
+    harness.calls.filter((call) => call.command === "apply_preview_action").length,
+    0,
+    "a switch action never falls back to the legacy apply path"
+  );
+  assert.equal(
+    harness.calls.filter((call) => call.command === "complete_profile_switch").length,
+    1
+  );
+  assert.equal(
+    harness.elements.get("status").textContent,
+    "Profile switch to Story complete: every action is verified."
+  );
+  assert.equal(harness.elements.get("profile-run-continue").hidden, true);
 });

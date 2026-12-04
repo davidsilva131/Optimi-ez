@@ -1,12 +1,13 @@
 use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::command::{
-    AbandonConsent, AbandonedTransaction, BuildChangeConfirmation, CommandOutcome, Consent,
-    DomainService, RecoveryReport, RecoveryStatus, RestoreAllConsent, RestoreAllPreview,
-    RestoreAllReport,
+    AbandonConsent, AbandonedTransaction, ActionConsent, BuildChangeConfirmation, CommandOutcome,
+    Consent, DomainService, ProfileActionOutcome, ProfileSwitchResult, RecoveryReport,
+    RecoveryStatus, RestoreAllConsent, RestoreAllPreview, RestoreAllReport,
 };
-use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, ProfileRunId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, JournalStore};
 use optimi_domain::model::{Preview, VerifiedChange};
+use optimi_domain::profile_run::{ProfileRun, ProfileSelectionSnapshot, ProfileStatus};
 use optimi_ipc::{
     AdmissionRefusal, Command, PROTOCOL_VERSION, Request, Response, ResponseBody, decode_request,
     encode_response, request_id_of,
@@ -32,6 +33,17 @@ pub trait WorkerCommands {
         &self,
         consent: &RestoreAllConsent,
     ) -> CommandOutcome<RestoreAllReport>;
+    fn begin_profile_run(&self, selection: &ProfileSelectionSnapshot)
+    -> CommandOutcome<ProfileRun>;
+    fn profile_status(&self) -> CommandOutcome<ProfileStatus>;
+    fn apply_profile_action(
+        &self,
+        run_id: &ProfileRunId,
+        preview_id: &PreviewId,
+        consent: &ActionConsent,
+    ) -> CommandOutcome<ProfileActionOutcome>;
+    fn complete_profile_switch(&self, run_id: &ProfileRunId)
+    -> CommandOutcome<ProfileSwitchResult>;
     fn abandon(
         &self,
         transaction_id: &TransactionId,
@@ -89,6 +101,33 @@ impl<A: SystemAdapter, J: JournalStore> WorkerCommands for DomainService<A, J> {
         consent: &RestoreAllConsent,
     ) -> CommandOutcome<RestoreAllReport> {
         DomainService::restore_all_managed_changes(self, consent)
+    }
+
+    fn begin_profile_run(
+        &self,
+        selection: &ProfileSelectionSnapshot,
+    ) -> CommandOutcome<ProfileRun> {
+        DomainService::begin_profile_run(self, selection)
+    }
+
+    fn profile_status(&self) -> CommandOutcome<ProfileStatus> {
+        DomainService::profile_status(self)
+    }
+
+    fn apply_profile_action(
+        &self,
+        run_id: &ProfileRunId,
+        preview_id: &PreviewId,
+        consent: &ActionConsent,
+    ) -> CommandOutcome<ProfileActionOutcome> {
+        DomainService::apply_action(self, run_id, preview_id, consent)
+    }
+
+    fn complete_profile_switch(
+        &self,
+        run_id: &ProfileRunId,
+    ) -> CommandOutcome<ProfileSwitchResult> {
+        DomainService::complete_profile_switch(self, run_id)
     }
 
     fn abandon(
@@ -173,6 +212,16 @@ fn handle<C: WorkerCommands>(commands: &C, request: Request) -> ResponseBody {
         }
         Command::RestoreAllManagedChanges(consent) => {
             ResponseBody::RestoreAllManagedChanges(commands.restore_all_managed_changes(&consent))
+        }
+        Command::BeginProfileRun(selection) => {
+            ResponseBody::BeginProfileRun(Box::new(commands.begin_profile_run(&selection)))
+        }
+        Command::ProfileStatus => ResponseBody::ProfileStatus(Box::new(commands.profile_status())),
+        Command::ApplyProfileAction(request) => ResponseBody::ApplyProfileAction(
+            commands.apply_profile_action(&request.run_id, &request.preview_id, &request.consent),
+        ),
+        Command::CompleteProfileSwitch(request) => {
+            ResponseBody::CompleteProfileSwitch(commands.complete_profile_switch(&request.run_id))
         }
         Command::Abandon(request) => {
             ResponseBody::Abandon(commands.abandon(&request.transaction_id, &request.service))

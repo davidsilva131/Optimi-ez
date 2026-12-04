@@ -2,8 +2,8 @@ mod support;
 
 use std::io::Cursor;
 
-use optimi_domain::command::{CommandOutcome, Consent};
-use optimi_domain::id::{PreviewId, ProfileId, TransactionId};
+use optimi_domain::command::{ActionConsent, CommandOutcome, Consent};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, ProfileRunId, TransactionId};
 use optimi_ipc::{
     Command, FrameReadError, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError, Request, Response,
     ResponseBody, decode_request, decode_response, encode_request, encode_response, read_frame,
@@ -31,7 +31,9 @@ fn every_command() -> Vec<Command> {
         }),
         Command::Apply(optimi_ipc::ApplyRequest {
             preview_id: preview_id.clone(),
-            consent: Consent { preview_id },
+            consent: Consent {
+                preview_id: preview_id.clone(),
+            },
         }),
         Command::Undo(optimi_ipc::UndoRequest {
             transaction_id: transaction_id.clone(),
@@ -45,6 +47,23 @@ fn every_command() -> Vec<Command> {
         Command::RestoreAllManagedChanges(support::restore_all_consent(
             &support::restore_all_preview("preview-2"),
         )),
+        Command::BeginProfileRun(optimi_domain::profile_run::ProfileSelectionSnapshot {
+            profile_id: ProfileId::parse("competitive").expect("profile id is valid"),
+            catalog_version: "0.1".to_owned(),
+            action_ids: vec![ActionId::parse("diagtrack-privacy").expect("action id is valid")],
+        }),
+        Command::ProfileStatus,
+        Command::ApplyProfileAction(optimi_ipc::ApplyProfileActionRequest {
+            run_id: ProfileRunId::parse("run-1").expect("profile run id is valid"),
+            preview_id: preview_id.clone(),
+            consent: ActionConsent {
+                preview_id: preview_id.clone(),
+                action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+            },
+        }),
+        Command::CompleteProfileSwitch(optimi_ipc::ProfileRunRequest {
+            run_id: ProfileRunId::parse("run-1").expect("profile run id is valid"),
+        }),
         Command::Abandon(optimi_ipc::AbandonRequest {
             transaction_id,
             service: "DiagTrack".to_owned(),

@@ -1,16 +1,20 @@
 #![allow(dead_code)]
 
 use optimi_domain::command::{
-    AbandonedTransaction, CommandOutcome, Consent, RecoveryReport, RecoveryStatus, Refusal,
-    RestoreAllConsent, RestoreAllItem, RestoreAllItemResult, RestoreAllItemStatus,
-    RestoreAllPreview, RestoreAllPreviewTransaction, RestoreAllReport, RestorePurpose,
+    AbandonedTransaction, CommandOutcome, Consent, ProfileSwitchResult, RecoveryReport,
+    RecoveryStatus, Refusal, RestoreAllConsent, RestoreAllItem, RestoreAllItemResult,
+    RestoreAllItemStatus, RestoreAllPreview, RestoreAllPreviewTransaction, RestoreAllReport,
+    RestorePurpose,
 };
-use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, ProfileRunId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{
     Evidence, MeasurementStatus, Observation, Operation, OperationSnapshot, Preview, Risk,
     ServiceRunState, ServiceStartType, ServiceState, VerifiedChange, WindowsIdentity,
     WindowsProductType, WindowsVersion,
+};
+use optimi_domain::profile_run::{
+    ProfileRun, ProfileRunOrigin, ProfileRunPhase, ProfileSelectionSnapshot, ProfileStatus,
 };
 use optimi_ipc::{PROTOCOL_VERSION, Response, ResponseBody};
 
@@ -172,9 +176,56 @@ pub fn restore_all_report() -> RestoreAllReport {
         }],
         complete: true,
         recovery: None,
+        switch: None,
     }
 }
 
 pub fn consent(preview_id: PreviewId) -> Consent {
     Consent { preview_id }
+}
+
+pub fn selection(action_ids: &[&str]) -> ProfileSelectionSnapshot {
+    ProfileSelectionSnapshot {
+        profile_id: profile_id(),
+        catalog_version: "0.1".to_owned(),
+        action_ids: action_ids
+            .iter()
+            .map(|id| ActionId::parse(*id).expect("action id is valid"))
+            .collect(),
+    }
+}
+
+pub fn profile_status() -> ProfileStatus {
+    ProfileStatus {
+        run: None,
+        managed_transactions: Vec::new(),
+        legacy_managed_changes: Vec::new(),
+        switch: None,
+        blocker: None,
+        writes_permitted: true,
+    }
+}
+
+pub fn switch_result() -> ProfileSwitchResult {
+    ProfileSwitchResult {
+        run_id: ProfileRunId::parse("run-2").expect("profile run id is valid"),
+        source_run_id: Some(ProfileRunId::parse("run-1").expect("profile run id is valid")),
+        phase: ProfileRunPhase::ApplyingTarget,
+        complete: false,
+        blocker: None,
+        actions: Vec::new(),
+    }
+}
+
+pub fn profile_run() -> ProfileRun {
+    ProfileRun::create(
+        ProfileRunId::parse("run-1").expect("profile run id is valid"),
+        &selection(&["diagtrack-privacy"]),
+        WindowsIdentity {
+            account: "player".to_owned(),
+            domain: Some("TEST".to_owned()),
+        },
+        ProfileRunOrigin::DirectApply,
+        ProfileRunPhase::Applying,
+    )
 }

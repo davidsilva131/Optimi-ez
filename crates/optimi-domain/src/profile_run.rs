@@ -267,7 +267,13 @@ impl ProfileRun {
                 )
             });
             if resolved {
-                ProfileRunPhase::Active
+                match (&self.origin, self.phase) {
+                    (
+                        ProfileRunOrigin::SwitchFrom { .. },
+                        ProfileRunPhase::ApplyingTarget | ProfileRunPhase::Partial,
+                    ) => ProfileRunPhase::ApplyingTarget,
+                    _ => ProfileRunPhase::Active,
+                }
             } else {
                 ProfileRunPhase::Partial
             }
@@ -280,7 +286,13 @@ impl ProfileRun {
         {
             ProfileRunPhase::Partial
         } else {
-            ProfileRunPhase::Active
+            match (&self.origin, self.phase) {
+                (
+                    ProfileRunOrigin::SwitchFrom { .. },
+                    ProfileRunPhase::ApplyingTarget | ProfileRunPhase::Partial,
+                ) => ProfileRunPhase::ApplyingTarget,
+                _ => ProfileRunPhase::Active,
+            }
         };
     }
 }
@@ -339,10 +351,19 @@ impl From<&JournalRecord> for ManagedChange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSwitchStatus {
+    pub source_run: ProfileRun,
+    pub target_run: ProfileRun,
+    pub source_pending: Vec<TransactionId>,
+    pub target_pending: Vec<ActionId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileStatus {
     pub run: Option<ProfileRun>,
     pub managed_transactions: Vec<ManagedChange>,
     pub legacy_managed_changes: Vec<ManagedChange>,
+    pub switch: Option<ProfileSwitchStatus>,
     pub blocker: Option<ProfileBlocker>,
     pub writes_permitted: bool,
 }
@@ -353,6 +374,7 @@ impl ProfileStatus {
             run: None,
             managed_transactions: Vec::new(),
             legacy_managed_changes: Vec::new(),
+            switch: None,
             blocker: Some(ProfileBlocker::JournalUntrusted),
             writes_permitted: false,
         }
@@ -379,6 +401,7 @@ pub fn reconcile(runs: &[ProfileRun], records: &[JournalRecord]) -> ProfileStatu
             })
             .map(ManagedChange::from)
             .collect(),
+        switch: switch_status(runs, records),
         blocker: None,
         writes_permitted: true,
     };
@@ -501,6 +524,47 @@ fn showing_run(
     status.run = Some(run.clone());
     status.managed_transactions = managed;
     status
+}
+
+fn switch_status(runs: &[ProfileRun], records: &[JournalRecord]) -> Option<ProfileSwitchStatus> {
+    let target = runs.iter().rev().find(|run| {
+        matches!(
+            run.phase,
+            ProfileRunPhase::RestoringPrevious
+                | ProfileRunPhase::ApplyingTarget
+                | ProfileRunPhase::Partial
+                | ProfileRunPhase::RecoveryRequired
+        ) && matches!(run.origin, ProfileRunOrigin::SwitchFrom { .. })
+    })?;
+    let ProfileRunOrigin::SwitchFrom { source_run_id } = &target.origin else {
+        return None;
+    };
+    let source = runs.iter().find(|run| &run.id == source_run_id)?;
+    let source_pending = records
+        .iter()
+        .filter(|record| {
+            record.profile_run_id.as_ref() == Some(&source.id)
+                && record.state != TransactionState::Restored
+        })
+        .map(|record| record.transaction_id.clone())
+        .collect();
+    let target_pending = target
+        .actions
+        .iter()
+        .filter(|action| {
+            !matches!(
+                action.result,
+                Some(ActionRunResult::Verified | ActionRunResult::NoOp)
+            )
+        })
+        .map(|action| action.action_id.clone())
+        .collect();
+    Some(ProfileSwitchStatus {
+        source_run: source.clone(),
+        target_run: target.clone(),
+        source_pending,
+        target_pending,
+    })
 }
 
 fn blocked(mut status: ProfileStatus, blocker: ProfileBlocker) -> ProfileStatus {

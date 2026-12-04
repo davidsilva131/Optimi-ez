@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use optimi_domain::adapter::SystemAdapter;
 use optimi_domain::catalog::Catalog;
 use optimi_domain::command::{
-    ActionConsent, CommandOutcome, Consent, DomainService, Refusal, RestoreAllItem,
-    RestoreAllItemResult, RestoreAllReport,
+    ActionConsent, CommandOutcome, Consent, DomainService, ProfileActionOutcome,
+    ProfileSwitchResult, ProfileSwitchStage, Refusal, RestoreAllItem, RestoreAllItemResult,
+    RestoreAllReport,
 };
-use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, ProfileRunId, TransactionId};
 use optimi_domain::journal::{
     ClearedHistory, JournalError, JournalOperation, JournalRecord, JournalStore, ReadOnlyJournal,
     TransactionState,
@@ -17,6 +18,9 @@ use optimi_domain::model::{
     ActivePowerPlan, AntiCheatState, Observation, Operation, OperationSnapshot, Preview,
     PrinterPresence, ReadFailure, ServiceRunState, ServiceSnapshot, ServiceStartType, ServiceState,
     VerifiedChange, WindowsIdentity, WindowsProductType, WindowsVersion, WriteFailure,
+};
+use optimi_domain::profile_run::{
+    ProfileRun, ProfileRunOrigin, ProfileRunPhase, ProfileSelectionSnapshot,
 };
 use optimi_domain::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 use optimi_ez::session::{Session, UiOutcome};
@@ -933,6 +937,7 @@ fn restore_all_sends_the_reviewed_set_to_the_worker_with_the_fresh_preview_id() 
         }],
         complete: true,
         recovery: None,
+        switch: None,
     };
     harness.script.push(
         optimi_ipc::encode_response(&Response {
@@ -969,4 +974,233 @@ fn restore_all_sends_the_reviewed_set_to_the_worker_with_the_fresh_preview_id() 
         })
     );
     assert_eq!(harness.writes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_switch_sends_the_target_selection_and_the_switch_purpose() {
+    let mut harness = harness(Ok(()));
+    harness
+        .journal
+        .append(managed_record("tx-1"))
+        .expect("managed record is seeded");
+    let CommandOutcome::Completed(reviewed) = harness.session.preview_restore_all() else {
+        panic!("expected a completed restore all preview");
+    };
+    let mut fresh = reviewed.clone();
+    fresh.id = PreviewId::parse("preview-9").expect("preview id is valid");
+    let report = RestoreAllReport {
+        items: vec![RestoreAllItem {
+            transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
+            action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+            result: RestoreAllItemResult::Restored(VerifiedChange {
+                transaction_id: TransactionId::parse("tx-1").expect("transaction id is valid"),
+                action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
+                operation: OperationSnapshot::Service {
+                    state: FakeAdapter::running(),
+                },
+            }),
+        }],
+        complete: true,
+        recovery: None,
+        switch: Some(ProfileSwitchStage {
+            source_run_id: ProfileRunId::parse("run-1").expect("profile run id is valid"),
+            target_run_id: ProfileRunId::parse("run-2").expect("profile run id is valid"),
+            phase: ProfileRunPhase::ApplyingTarget,
+            blocker: None,
+        }),
+    };
+    harness.script.push(
+        optimi_ipc::encode_response(&Response {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 1,
+            body: ResponseBody::RestoreAllPreview(CommandOutcome::Completed(fresh)),
+        })
+        .expect("preview response encodes"),
+    );
+    harness.script.push(
+        optimi_ipc::encode_response(&Response {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 2,
+            body: ResponseBody::RestoreAllManagedChanges(CommandOutcome::Completed(report.clone())),
+        })
+        .expect("report response encodes"),
+    );
+    let selection = ProfileSelectionSnapshot {
+        profile_id: profile(),
+        catalog_version: "0.1".to_owned(),
+        action_ids: vec![ActionId::parse("sysmain-service").expect("action id is valid")],
+    };
+
+    let outcome = harness.session.begin_profile_switch(
+        &reviewed.id,
+        &[TransactionId::parse("tx-1").expect("transaction id is valid")],
+        &selection,
+    );
+
+    assert_eq!(outcome, UiOutcome::Completed(report));
+    assert_eq!(
+        harness.script.log.commands(),
+        vec![
+            Command::PreviewRestoreAll,
+            Command::RestoreAllManagedChanges(optimi_domain::command::RestoreAllConsent {
+                preview_id: PreviewId::parse("preview-9").expect("preview id is valid"),
+                transaction_ids: vec![
+                    TransactionId::parse("tx-1").expect("transaction id is valid")
+                ],
+                purpose: optimi_domain::command::RestorePurpose::SwitchTo(selection),
+            }),
+        ]
+    );
+    assert_eq!(harness.writes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_profile_action_is_applied_through_the_worker_with_the_target_run_id() {
+    let mut harness = harness(Ok(()));
+    let reviewed = match harness.session.preview(&profile()) {
+        CommandOutcome::Completed(preview) => preview,
+        other => panic!("preview must complete, found {other:?}"),
+    };
+    let action_id = ActionId::parse("diagtrack-privacy").expect("action id is valid");
+    let reviewed_action = reviewed
+        .actions
+        .iter()
+        .find(|action| action.action_id == action_id)
+        .expect("the competitive profile carries the DiagTrack action")
+        .clone();
+    let mut scoped = reviewed.clone();
+    scoped.id = PreviewId::parse("preview-9").expect("preview id is valid");
+    scoped.actions = vec![reviewed_action];
+    let run_id = ProfileRunId::parse("run-2").expect("profile run id is valid");
+    let change = VerifiedChange {
+        transaction_id: TransactionId::parse("tx-2").expect("transaction id is valid"),
+        action_id: action_id.clone(),
+        operation: OperationSnapshot::Service {
+            state: preview_target(&scoped.actions[0]),
+        },
+    };
+    harness.script.push(preview_reply(scoped.clone(), 1));
+    harness.script.push(
+        optimi_ipc::encode_response(&Response {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 2,
+            body: ResponseBody::ApplyProfileAction(CommandOutcome::Completed(
+                ProfileActionOutcome::Verified(change.clone()),
+            )),
+        })
+        .expect("apply response encodes"),
+    );
+
+    let outcome = harness.session.apply_profile_action(
+        &run_id,
+        &reviewed.id,
+        &ActionConsent {
+            preview_id: reviewed.id.clone(),
+            action_id: action_id.clone(),
+        },
+    );
+
+    assert_eq!(
+        outcome,
+        UiOutcome::Completed(ProfileActionOutcome::Verified(change))
+    );
+    assert_eq!(
+        harness.script.log.commands(),
+        vec![
+            Command::PreviewAction(PreviewActionRequest {
+                profile_id: profile(),
+                action_id: action_id.clone(),
+            }),
+            Command::ApplyProfileAction(optimi_ipc::ApplyProfileActionRequest {
+                run_id: run_id.clone(),
+                preview_id: PreviewId::parse("preview-9").expect("preview id is valid"),
+                consent: ActionConsent {
+                    preview_id: PreviewId::parse("preview-9").expect("preview id is valid"),
+                    action_id,
+                },
+            }),
+        ]
+    );
+    assert_eq!(harness.writes.load(Ordering::SeqCst), 0);
+    assert!(harness.journal.read().is_empty());
+}
+
+#[test]
+fn completing_a_switch_uses_its_own_command_and_never_writes_locally() {
+    let mut harness = harness(Ok(()));
+    let run_id = ProfileRunId::parse("run-2").expect("profile run id is valid");
+    let result = ProfileSwitchResult {
+        run_id: run_id.clone(),
+        source_run_id: Some(ProfileRunId::parse("run-1").expect("profile run id is valid")),
+        phase: ProfileRunPhase::Active,
+        complete: true,
+        blocker: None,
+        actions: Vec::new(),
+    };
+    harness.script.push(
+        optimi_ipc::encode_response(&Response {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 1,
+            body: ResponseBody::CompleteProfileSwitch(CommandOutcome::Completed(result.clone())),
+        })
+        .expect("switch response encodes"),
+    );
+
+    let outcome = harness.session.complete_profile_switch(&run_id);
+
+    assert_eq!(outcome, UiOutcome::Completed(result));
+    assert_eq!(
+        harness.script.log.commands(),
+        vec![Command::CompleteProfileSwitch(
+            optimi_ipc::ProfileRunRequest { run_id }
+        )]
+    );
+    assert_eq!(harness.writes.load(Ordering::SeqCst), 0);
+    assert!(harness.journal.read().is_empty());
+}
+
+#[test]
+fn starting_a_run_from_a_reviewed_preview_sends_its_exact_selection() {
+    let mut harness = harness(Ok(()));
+    let reviewed = match harness.session.preview(&profile()) {
+        CommandOutcome::Completed(preview) => preview,
+        other => panic!("preview must complete, found {other:?}"),
+    };
+    let selection = ProfileSelectionSnapshot {
+        profile_id: reviewed.profile_id.clone(),
+        catalog_version: reviewed.catalog_version.clone(),
+        action_ids: reviewed
+            .actions
+            .iter()
+            .map(|action| action.action_id.clone())
+            .collect(),
+    };
+    let run = ProfileRun::create(
+        ProfileRunId::parse("run-1").expect("profile run id is valid"),
+        &selection,
+        WindowsIdentity {
+            account: "player".to_owned(),
+            domain: Some("TEST".to_owned()),
+        },
+        ProfileRunOrigin::DirectApply,
+        ProfileRunPhase::Applying,
+    );
+    harness.script.push(
+        optimi_ipc::encode_response(&Response {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 1,
+            body: ResponseBody::BeginProfileRun(Box::new(CommandOutcome::Completed(run.clone()))),
+        })
+        .expect("run response encodes"),
+    );
+
+    let outcome = harness.session.begin_profile_run(&reviewed.id);
+
+    assert_eq!(outcome, UiOutcome::Completed(run));
+    assert_eq!(
+        harness.script.log.commands(),
+        vec![Command::BeginProfileRun(selection)]
+    );
+    assert_eq!(harness.writes.load(Ordering::SeqCst), 0);
+    assert!(harness.journal.read().is_empty());
 }

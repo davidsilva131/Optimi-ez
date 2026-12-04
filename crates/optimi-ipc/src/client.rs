@@ -1,17 +1,19 @@
 use std::fmt;
 
 use optimi_domain::command::{
-    AbandonedTransaction, CommandOutcome, Consent, RecoveryReport, RecoveryStatus, Refusal,
-    RestoreAllConsent, RestoreAllPreview, RestoreAllReport, RestorePurpose,
+    AbandonedTransaction, ActionConsent, CommandOutcome, Consent, ProfileActionOutcome,
+    ProfileSwitchResult, RecoveryReport, RecoveryStatus, Refusal, RestoreAllConsent,
+    RestoreAllPreview, RestoreAllReport, RestorePurpose,
 };
-use optimi_domain::id::{ActionId, PreviewId, ProfileId, TransactionId};
+use optimi_domain::id::{ActionId, PreviewId, ProfileId, ProfileRunId, TransactionId};
 use optimi_domain::journal::ClearedHistory;
 use optimi_domain::model::{Preview, VerifiedChange};
+use optimi_domain::profile_run::{ProfileRun, ProfileSelectionSnapshot, ProfileStatus};
 
 use crate::{
-    AbandonRequest, ApplyRequest, Command, PROTOCOL_VERSION, PreviewActionRequest, PreviewRequest,
-    ProtocolError, Request, ResponseBody, RestoreTransactionRequest, UndoRequest, decode_response,
-    encode_request,
+    AbandonRequest, ApplyProfileActionRequest, ApplyRequest, Command, PROTOCOL_VERSION,
+    PreviewActionRequest, PreviewRequest, ProfileRunRequest, ProtocolError, Request, ResponseBody,
+    RestoreTransactionRequest, UndoRequest, decode_response, encode_request,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +238,101 @@ impl<T: WorkerTransport> WorkerClient<T> {
             purpose: RestorePurpose::UserRequested,
         };
         self.restore_all_managed_changes(&consent)
+    }
+
+    pub fn restore_all_managed_changes_for_switch(
+        &mut self,
+        reviewed: &RestoreAllPreview,
+        selection: &ProfileSelectionSnapshot,
+    ) -> Result<CommandOutcome<RestoreAllReport>, WorkerError> {
+        let fresh = match self.preview_restore_all()? {
+            CommandOutcome::Completed(preview) => preview,
+            CommandOutcome::Refused(refusal) => return Err(WorkerError::PreviewRefused(refusal)),
+            _ => return Err(WorkerError::UnexpectedReply),
+        };
+        if !matches_restore_review(&fresh, reviewed) {
+            return Ok(CommandOutcome::Refused(Refusal::PreviewStateChanged {
+                preview_id: reviewed.id.to_string(),
+            }));
+        }
+        let consent = RestoreAllConsent {
+            preview_id: fresh.id.clone(),
+            transaction_ids: fresh
+                .transactions
+                .iter()
+                .map(|transaction| transaction.transaction_id.clone())
+                .collect(),
+            purpose: RestorePurpose::SwitchTo(selection.clone()),
+        };
+        self.restore_all_managed_changes(&consent)
+    }
+
+    pub fn begin_profile_run(
+        &mut self,
+        selection: &ProfileSelectionSnapshot,
+    ) -> Result<CommandOutcome<ProfileRun>, WorkerError> {
+        match self.send(Command::BeginProfileRun(selection.clone()))? {
+            ResponseBody::BeginProfileRun(outcome) => Ok(*outcome),
+            _ => Err(self.unexpected_reply()),
+        }
+    }
+
+    pub fn profile_status(&mut self) -> Result<CommandOutcome<ProfileStatus>, WorkerError> {
+        match self.send(Command::ProfileStatus)? {
+            ResponseBody::ProfileStatus(outcome) => Ok(*outcome),
+            _ => Err(self.unexpected_reply()),
+        }
+    }
+
+    pub fn apply_profile_action(
+        &mut self,
+        run_id: &ProfileRunId,
+        preview_id: &PreviewId,
+        consent: &ActionConsent,
+    ) -> Result<CommandOutcome<ProfileActionOutcome>, WorkerError> {
+        match self.send(Command::ApplyProfileAction(ApplyProfileActionRequest {
+            run_id: run_id.clone(),
+            preview_id: preview_id.clone(),
+            consent: consent.clone(),
+        }))? {
+            ResponseBody::ApplyProfileAction(outcome) => Ok(outcome),
+            _ => Err(self.unexpected_reply()),
+        }
+    }
+
+    pub fn apply_profile_action_reviewed(
+        &mut self,
+        reviewed: &Preview,
+        run_id: &ProfileRunId,
+        action_id: &ActionId,
+    ) -> Result<CommandOutcome<ProfileActionOutcome>, WorkerError> {
+        let fresh = match self.preview_action(&reviewed.profile_id, action_id)? {
+            CommandOutcome::Completed(preview) => preview,
+            CommandOutcome::Refused(refusal) => return Err(WorkerError::PreviewRefused(refusal)),
+            _ => return Err(WorkerError::UnexpectedReply),
+        };
+        if !matches_action_review(&fresh, reviewed, action_id) {
+            return Ok(CommandOutcome::Refused(Refusal::PreviewStateChanged {
+                preview_id: reviewed.id.to_string(),
+            }));
+        }
+        let consent = ActionConsent {
+            preview_id: fresh.id.clone(),
+            action_id: action_id.clone(),
+        };
+        self.apply_profile_action(run_id, &fresh.id, &consent)
+    }
+
+    pub fn complete_profile_switch(
+        &mut self,
+        run_id: &ProfileRunId,
+    ) -> Result<CommandOutcome<ProfileSwitchResult>, WorkerError> {
+        match self.send(Command::CompleteProfileSwitch(ProfileRunRequest {
+            run_id: run_id.clone(),
+        }))? {
+            ResponseBody::CompleteProfileSwitch(outcome) => Ok(outcome),
+            _ => Err(self.unexpected_reply()),
+        }
     }
 
     pub fn recover_pending_transactions(
