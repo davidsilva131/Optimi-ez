@@ -1,0 +1,12 @@
+{
+  "FormatVersion": 0,
+  "bIsIncompleteInstall": false,
+  "LaunchCommand": "",
+  "LaunchExecutable": "uplaylaunch.exe",
+  "AppName": "UbisoftTitle",
+  "CatalogItemId": "99999999888888887777777766666666",
+  "CatalogNamespace": "5b7cf1a4e1a84f4d9a1c3e5b7d9f0a2c",
+  "DisplayName": "Ubisoft Title",
+  "InstallLocation": "C:\\Games\\Epic\\UbisoftTitle",
+  "AppCategories": ["games"]
+}

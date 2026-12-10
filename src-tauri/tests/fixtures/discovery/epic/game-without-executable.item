@@ -1,0 +1,11 @@
+{
+  "FormatVersion": 0,
+  "bIsIncompleteInstall": false,
+  "LaunchCommand": "",
+  "AppName": "Turtle",
+  "CatalogItemId": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+  "CatalogNamespace": "5b7cf1a4e1a84f4d9a1c3e5b7d9f0a2c",
+  "DisplayName": "Example Game",
+  "InstallLocation": "C:\\Games\\Epic\\ExampleGame",
+  "AppCategories": ["games"]
+}

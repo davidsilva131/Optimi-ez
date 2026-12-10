@@ -1,0 +1,13 @@
+{
+  "FormatVersion": 0,
+  "bIsIncompleteInstall": false,
+  "AppVersionString": "1.7.1.0o Win",
+  "LaunchCommand": "",
+  "LaunchExecutable": "FarmingSimulator2019.exe",
+  "AppName": "Stellula",
+  "CatalogItemId": "f71268e4d1c144aea3cb30b7ab5a7b0e",
+  "CatalogNamespace": "5b7cf1a4e1a84f4d9a1c3e5b7d9f0a2c",
+  "DisplayName": "Farming Simulator 19",
+  "InstallLocation": "C:\\Games\\Epic\\FarmingSimulator19",
+  "AppCategories": ["public", "games", "applications"]
+}

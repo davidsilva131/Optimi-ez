@@ -4,6 +4,7 @@ target-s3-registry
 target-s3-catalog
 target-s6-restore-all
 target-s6-switch
+target-s7-discovery
 **/*.rs.bk
 *.pdb
 **/mutants.out*/

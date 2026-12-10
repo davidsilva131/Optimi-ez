@@ -1,3 +1,4 @@
+pub mod discovery_support;
 pub mod journal;
 pub mod journal_key;
 mod printers;
