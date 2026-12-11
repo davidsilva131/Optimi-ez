@@ -167,6 +167,66 @@ fn apply_reviewed_previews_over_the_worker_and_applies_the_worker_preview() {
 }
 
 #[test]
+fn a_second_apply_reuses_the_live_worker_session() {
+    let reviewed = support::preview("preview-1");
+    let first_fresh = support::preview("preview-9");
+    let second_fresh = support::preview("preview-10");
+    let transport = FakeTransport::new(Ok(()))
+        .with_reply(support::response_frame(
+            ResponseBody::Preview(CommandOutcome::Completed(first_fresh.clone())),
+            1,
+        ))
+        .with_reply(support::response_frame(
+            ResponseBody::Apply(CommandOutcome::Completed(support::verified_change())),
+            2,
+        ))
+        .with_reply(support::response_frame(
+            ResponseBody::Preview(CommandOutcome::Completed(second_fresh.clone())),
+            3,
+        ))
+        .with_reply(support::response_frame(
+            ResponseBody::Apply(CommandOutcome::Completed(support::verified_change())),
+            4,
+        ));
+    let log = transport.log.clone();
+    let mut client = WorkerClient::new(transport);
+
+    let first = client
+        .apply_reviewed(&reviewed)
+        .expect("the first reviewed preview applies");
+    let second = client
+        .apply_reviewed(&reviewed)
+        .expect("the second reviewed preview applies in the same session");
+
+    assert_eq!(first, CommandOutcome::Completed(support::verified_change()));
+    assert_eq!(
+        second,
+        CommandOutcome::Completed(support::verified_change())
+    );
+    assert_eq!(
+        log.commands(),
+        vec![
+            Command::Preview(PreviewRequest {
+                profile_id: support::profile_id()
+            }),
+            Command::Apply(ApplyRequest {
+                preview_id: first_fresh.id.clone(),
+                consent: support::consent(first_fresh.id.clone())
+            }),
+            Command::Preview(PreviewRequest {
+                profile_id: support::profile_id()
+            }),
+            Command::Apply(ApplyRequest {
+                preview_id: second_fresh.id.clone(),
+                consent: support::consent(second_fresh.id.clone())
+            }),
+        ]
+    );
+    assert_eq!(log.read().starts, 1);
+    assert_eq!(log.read().closes, 0);
+}
+
+#[test]
 fn apply_action_reviewed_reviews_only_the_chosen_action_and_applies_its_scoped_preview() {
     let reviewed = support::preview("preview-1");
     let action_id = ActionId::parse("diagtrack-privacy").expect("action id is valid");
