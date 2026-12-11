@@ -1,4 +1,5 @@
 pub mod custom_profiles;
+pub mod discovery;
 pub mod session;
 
 use std::path::PathBuf;
@@ -61,6 +62,11 @@ fn custom_profile_refusal(error: &CustomProfileStoreError) -> CustomProfileRefus
 #[tauri::command]
 fn catalog_overview(state: State<'_, AppState>) -> CatalogOverview {
     state.catalog.overview()
+}
+
+#[tauri::command]
+fn scan_supported_launchers() -> optimi_domain::discovery::GameDiscoveryReport {
+    discovery::scan_supported_launchers()
 }
 
 #[tauri::command]
@@ -402,6 +408,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             catalog_overview,
+            scan_supported_launchers,
             list_custom_profiles,
             save_custom_profile,
             export_custom_profile,

@@ -1,0 +1,28 @@
+"libraryfolders"
+{
+	"0"
+	{
+		"path"		"C:\\Program Files (x86)\\Steam"
+		"label"		""
+		"contentid"		"2528589054114421789"
+		"totalsize"		"0"
+		"update_clean_bytes_tally"		"0"
+		"time_last_update_verified"		"1794942078"
+		"apps"
+		{
+			"228980"		"25674515"
+			"730"		"35651584000"
+		}
+	}
+	"1"
+	{
+		"path"		"D:\\SteamLibrary"
+		"label"		""
+		"contentid"		"111111111111111111"
+		"totalsize"		"0"
+		"apps"
+		{
+			"3321460"		"155368526618"
+		}
+	}
+}

@@ -1,0 +1,10 @@
+{
+  "FormatVersion": 0,
+  "bIsIncompleteInstall": true,
+  "AppName": "PausedDownload",
+  "CatalogItemId": "11111111222222223333333344444444",
+  "CatalogNamespace": "5b7cf1a4e1a84f4d9a1c3e5b7d9f0a2c",
+  "DisplayName": "Paused Download",
+  "InstallLocation": "C:\\Games\\Epic\\PausedDownload",
+  "AppCategories": ["games"]
+}
