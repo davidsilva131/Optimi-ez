@@ -111,14 +111,26 @@ fn started_at() -> Result<u64, WorkerFailure> {
 
 fn spawn_watchdog(activity: Arc<AtomicU64>) {
     std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(WATCHDOG_INTERVAL);
-            let idle = now_millis().saturating_sub(activity.load(Ordering::Relaxed));
-            if idle >= IDLE_TIMEOUT.as_millis() as u64 {
-                std::process::exit(0);
-            }
-        }
+        watchdog_loop(&activity, std::thread::sleep, now_millis, || {
+            std::process::exit(0)
+        });
     });
+}
+
+fn watchdog_loop(
+    activity: &AtomicU64,
+    mut sleep: impl FnMut(Duration),
+    mut now_millis: impl FnMut() -> u64,
+    exit: impl FnOnce(),
+) {
+    loop {
+        sleep(WATCHDOG_INTERVAL);
+        let idle = now_millis().saturating_sub(activity.load(Ordering::Relaxed));
+        if idle >= IDLE_TIMEOUT.as_millis() as u64 {
+            exit();
+            return;
+        }
+    }
 }
 
 fn now_millis() -> u64 {
@@ -157,7 +169,50 @@ impl AcceptanceBackoff {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    #[test]
+    fn a_worker_exits_ten_minutes_after_its_most_recent_activity() {
+        let activity = AtomicU64::new(0);
+        let now = Cell::new(0u64);
+        let refresh_at = Duration::from_secs(9 * 60).as_millis() as u64;
+        let refreshed_activity = Cell::new(None);
+        let refreshes = Cell::new(0u32);
+        let exit_at = Cell::new(None);
+        let exits = Cell::new(0u32);
+        let wakes = Cell::new(0u32);
+
+        watchdog_loop(
+            &activity,
+            |interval| {
+                wakes.set(wakes.get() + 1);
+                assert!(wakes.get() <= 100, "the watchdog never requested exit");
+                now.set(now.get() + interval.as_millis() as u64);
+                if now.get() == refresh_at {
+                    activity.store(now.get(), Ordering::Relaxed);
+                    refreshed_activity.set(Some(now.get()));
+                    refreshes.set(refreshes.get() + 1);
+                }
+            },
+            || now.get(),
+            || {
+                exits.set(exits.get() + 1);
+                exit_at.set(Some(now.get()));
+            },
+        );
+
+        assert_eq!(refreshes.get(), 1);
+        assert_eq!(exits.get(), 1);
+        let refreshed_activity = refreshed_activity.get().expect("activity was refreshed");
+        let exit_at = exit_at.get().expect("the watchdog requested exit");
+        assert_eq!(
+            exit_at - refreshed_activity,
+            Duration::from_secs(10 * 60).as_millis() as u64,
+            "the idle window is measured from the refreshed activity"
+        );
+    }
 
     #[test]
     fn a_rejected_client_waits_with_exponential_backoff_up_to_the_cap() {
