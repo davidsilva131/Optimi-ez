@@ -177,20 +177,24 @@ mod tests {
     fn a_worker_exits_ten_minutes_after_its_most_recent_activity() {
         let activity = AtomicU64::new(0);
         let now = Cell::new(0u64);
-        let refresh_at = Duration::from_secs(9 * 60).as_millis() as u64;
+        let interval_millis = WATCHDOG_INTERVAL.as_millis() as u64;
+        let idle_timeout_millis = IDLE_TIMEOUT.as_millis() as u64;
+        let refresh_wake = (idle_timeout_millis / 2) / interval_millis;
+        let horizon_wakes = refresh_wake + idle_timeout_millis / interval_millis + 1;
         let refreshed_activity = Cell::new(None);
         let refreshes = Cell::new(0u32);
         let exit_at = Cell::new(None);
         let exits = Cell::new(0u32);
-        let wakes = Cell::new(0u32);
+        let wakes = Cell::new(0u64);
 
         watchdog_loop(
             &activity,
             |interval| {
-                wakes.set(wakes.get() + 1);
-                assert!(wakes.get() <= 100, "the watchdog never requested exit");
+                let wake = wakes.get() + 1;
+                wakes.set(wake);
+                assert!(wake <= horizon_wakes, "the watchdog never requested exit");
                 now.set(now.get() + interval.as_millis() as u64);
-                if now.get() == refresh_at {
+                if wake == refresh_wake {
                     activity.store(now.get(), Ordering::Relaxed);
                     refreshed_activity.set(Some(now.get()));
                     refreshes.set(refreshes.get() + 1);
