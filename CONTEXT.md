@@ -40,6 +40,24 @@ _Avoid_: remote catalog, action plugin.
 The Windows account associated with the interactive session in which a person uses the application and gives consent. It is distinct from the elevated identity under which a system operation may run.
 _Avoid_: game account, administrator (when referring to the person using the application).
 
+## Descubrimiento de juegos
+
+**Game Identity**:
+Identidad cerrada de un juego, establecida mediante una coincidencia revisada y determinista. Un nombre mostrado, una ruta o un ID de launcher no constituyen por sí solos una Game Identity.
+_Avoid_: game title, executable name.
+
+**Game Discovery Entry**:
+Observación de una instalación de juego a partir de un registro de launcher o de un ejecutable seleccionado por la persona; conserva su origen y ubicación observada. Puede tener una identidad no reconocida o carecer de Profile curado, pero no agrega un juego ni una operación al catálogo.
+_Avoid_: fabricated game, catalog entry.
+
+**Launcher Scan**:
+Observación de solo lectura de un launcher compatible. Su resultado distingue entre launcher ausente, escaneo completo sin entradas, escaneo parcial y fuente inaccesible.
+_Avoid_: launcher import.
+
+**Profile Availability**:
+Resultado determinista de resolver una Game Identity reconocida al Profile de juego curado correspondiente. Si no está disponible, se indica el motivo; los Profiles base no se usan como fallback.
+_Avoid_: guessed Profile, default Profile.
+
 ## Review and changes
 
 **Preview**:
