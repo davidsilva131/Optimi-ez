@@ -47,6 +47,18 @@
         </dl>
       </section>
 
+      <section class="rounded-panel border border-border bg-panel px-[22px] py-5" aria-labelledby="library-heading">
+        <div class="mb-4 flex items-start justify-between gap-4">
+          <div>
+            <h2 id="library-heading" class="text-section font-semibold uppercase tracking-[0.04em] text-muted" data-i18n="library.title"></h2>
+            <p class="mt-1 text-detail text-muted" data-i18n="library.hint"></p>
+          </div>
+          <button id="library-scan" type="button" class="button" data-i18n="library.scan"></button>
+        </div>
+        <p id="library-status" class="mb-3 min-h-[22px] text-muted" role="status"></p>
+        <div id="library-results" class="grid gap-[14px]"></div>
+      </section>
+
       <section class="rounded-panel border border-border bg-panel px-[22px] py-5" aria-labelledby="preview-heading">
         <div class="mb-4 flex items-start justify-between gap-4">
           <div>

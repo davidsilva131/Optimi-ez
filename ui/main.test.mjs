@@ -17,6 +17,9 @@ const elementIds = [
   "profile-evidence",
   "action-list",
   "guide-list",
+  "library-scan",
+  "library-status",
+  "library-results",
   "refresh",
   "apply",
   "change-summary",
@@ -2035,4 +2038,393 @@ test("a no-op target action is recorded without a transaction and completes the 
     "Profile switch to Story complete: every action is verified."
   );
   assert.equal(harness.elements.get("profile-run-continue").hidden, true);
+});
+
+function discoveryEntryFixture(overrides = {}) {
+  return {
+    identity: { kind: "recognized", game: "cs2" },
+    display_name: "Counter-Strike 2",
+    location: {
+      path: "C:/Games/Counter-Strike 2",
+      kind: { kind: "directory", executable: "cs2.exe" },
+      availability: "reachable"
+    },
+    origins: [{ kind: "launcher", launcher: "steam", launcher_game_id: "730" }],
+    profile: { status: "available", profile_id: "cs2" },
+    ...overrides
+  };
+}
+
+function discoveryReportFixture(sources) {
+  return { sources };
+}
+
+function libraryHarness(report, handlers = {}) {
+  return createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: (args) => completed(previewFixture({ profile_id: args.profileId })),
+    recovery_status: completed(recoveryStatus()),
+    profile_status: completed(machineFixture()),
+    list_custom_profiles: [],
+    scan_supported_launchers: report,
+    ...handlers
+  });
+}
+
+test("a library scan renders all four launcher sources in order and their states", async () => {
+  const report = discoveryReportFixture([
+    { launcher: "xbox", state: { state: "empty" } },
+    { launcher: "gog", state: { state: "unavailable", reason: "permission_denied" } },
+    { launcher: "epic", state: { state: "not_installed" } },
+    { launcher: "steam", state: { state: "complete", entries: [discoveryEntryFixture()] } }
+  ]);
+  const harness = await libraryHarness(report);
+  assert.equal(
+    harness.calls.filter((call) => call.command === "scan_supported_launchers").length,
+    0,
+    "no scan runs on page load"
+  );
+  const results = harness.elements.get("library-results");
+  assert.equal(results.children.length, 0);
+
+  harness.elements.get("library-scan").click();
+  await settle();
+
+  assert.equal(
+    harness.calls.filter((call) => call.command === "scan_supported_launchers").length,
+    1
+  );
+  assert.deepEqual(
+    results.children.map((article) => article.children[0].children[0].textContent),
+    ["Steam", "Epic Games", "GOG", "Xbox"]
+  );
+  const hasText = (value) => findAll(results, (el) => el.textContent === value).length > 0;
+  assert.ok(hasText("Complete"));
+  assert.ok(hasText("Not installed"));
+  assert.ok(hasText("Unavailable"));
+  assert.ok(hasText("Source unavailable: permission denied"));
+  assert.ok(hasText("No games found"));
+  assert.ok(hasText("Counter-Strike 2"));
+  assert.ok(hasText("Recognized game: CS2"));
+  assert.ok(hasText("C:/Games/Counter-Strike 2"));
+  assert.ok(hasText("Steam (730)"));
+  assert.ok(hasText("Profile CS2 is available."));
+  assert.ok(hasText("Preview CS2"));
+
+  harness.switchLanguage("es");
+
+  assert.deepEqual(
+    results.children.map((article) => article.children[0].children[0].textContent),
+    ["Steam", "Epic Games", "GOG", "Xbox"]
+  );
+  assert.ok(hasText("Completa"));
+  assert.ok(hasText("No instalado"));
+  assert.ok(hasText("No disponible"));
+  assert.ok(hasText("Origen no disponible: permiso denegado"));
+  assert.ok(hasText("No se encontraron juegos"));
+  assert.ok(hasText("Juego reconocido: CS2"));
+  assert.ok(hasText("El perfil CS2 está disponible."));
+  assert.ok(hasText("Vista previa de CS2"));
+  assert.ok(hasText("Ubicación"));
+  assert.ok(hasText("Orígenes"));
+});
+
+test("a partial library source lists entries, every origin, unreachable location, and its issues", async () => {
+  const entry = discoveryEntryFixture({
+    identity: { kind: "unrecognized", failure: "no_exact_rule" },
+    display_name: null,
+    location: {
+      path: "D:/Games/Mystery",
+      kind: { kind: "executable" },
+      availability: "unreachable"
+    },
+    origins: [
+      { kind: "launcher", launcher: "steam", launcher_game_id: null },
+      { kind: "launcher", launcher: "epic", launcher_game_id: "epic-1" },
+      { kind: "manual_executable" }
+    ],
+    profile: { status: "none", reason: "unknown_identity" }
+  });
+  const report = discoveryReportFixture([
+    { launcher: "steam", state: { state: "not_installed" } },
+    { launcher: "epic", state: { state: "not_installed" } },
+    {
+      launcher: "gog",
+      state: {
+        state: "partial",
+        entries: [entry],
+        issues: [
+          { kind: "malformed_record", record: "library.json" },
+          { kind: "unreadable_record", record: "games.db", reason: "locked_source" },
+          { kind: "unreachable_location", record: "app-1" },
+          { kind: "unsupported_record", record: "legacy.dat" },
+          { kind: "limited_coverage", scope: "steam-family" }
+        ]
+      }
+    },
+    { launcher: "xbox", state: { state: "empty" } }
+  ]);
+  const harness = await libraryHarness(report);
+  harness.elements.get("library-scan").click();
+  await settle();
+  const results = harness.elements.get("library-results");
+  const hasText = (value) => findAll(results, (el) => el.textContent === value).length > 0;
+  assert.ok(hasText("Partial"));
+  assert.ok(hasText("Steam"));
+  assert.ok(hasText("Unrecognized (no exact rule)"));
+  assert.ok(hasText("D:/Games/Mystery (Unreachable)"));
+  assert.ok(hasText("Steam (no game id) · Epic Games (epic-1) · Manual executable"));
+  assert.ok(hasText("No profile: the game identity is unknown."));
+  assert.ok(hasText("Source issues"));
+  assert.ok(hasText("Malformed record: library.json"));
+  assert.ok(hasText("Unreadable record games.db: locked source"));
+  assert.ok(hasText("Unreachable location: app-1"));
+  assert.ok(hasText("Unsupported record: legacy.dat"));
+  assert.ok(hasText("Limited coverage: steam-family"));
+  assert.ok(hasText("No games found"));
+
+  harness.switchLanguage("es");
+
+  assert.ok(hasText("Parcial"));
+  assert.ok(hasText("No reconocido (sin regla exacta)"));
+  assert.ok(hasText("D:/Games/Mystery (Inaccesible)"));
+  assert.ok(hasText("Steam (sin identificador) · Epic Games (epic-1) · Ejecutable manual"));
+  assert.ok(hasText("Sin perfil: la identidad del juego es desconocida."));
+  assert.ok(hasText("Problemas del origen"));
+  assert.ok(hasText("Registro mal formado: library.json"));
+  assert.ok(hasText("Registro ilegible games.db: origen bloqueado"));
+  assert.ok(hasText("Ubicación inaccesible: app-1"));
+  assert.ok(hasText("Registro no compatible: legacy.dat"));
+  assert.ok(hasText("Cobertura limitada: steam-family"));
+});
+
+test("unrecognized identities and recognized entries without a curated profile show distinct reasons", async () => {
+  const entries = [
+    discoveryEntryFixture({
+      display_name: "Mystery entry",
+      identity: { kind: "unrecognized", failure: "no_exact_rule" },
+      profile: { status: "none", reason: "unknown_identity" }
+    }),
+    discoveryEntryFixture({
+      display_name: "Ambiguous entry",
+      identity: { kind: "unrecognized", failure: "ambiguous" },
+      profile: { status: "none", reason: "ambiguous_identity" }
+    }),
+    discoveryEntryFixture({
+      display_name: "League of Legends",
+      identity: { kind: "recognized", game: "lol" },
+      profile: { status: "none", reason: "no_curated_profile" }
+    })
+  ];
+  const report = discoveryReportFixture([
+    { launcher: "steam", state: { state: "complete", entries } },
+    { launcher: "epic", state: { state: "not_installed" } },
+    { launcher: "gog", state: { state: "not_installed" } },
+    { launcher: "xbox", state: { state: "not_installed" } }
+  ]);
+  const harness = await libraryHarness(report);
+  harness.elements.get("library-scan").click();
+  await settle();
+  const results = harness.elements.get("library-results");
+  const hasText = (value) => findAll(results, (el) => el.textContent === value).length === 1;
+  assert.ok(hasText("No profile: the game identity is unknown."));
+  assert.ok(hasText("No profile: the game identity is ambiguous."));
+  assert.ok(hasText("No profile: no curated profile is available for this game."));
+  assert.ok(hasText("Unrecognized (no exact rule)"));
+  assert.ok(hasText("Unrecognized (ambiguous)"));
+  assert.ok(hasText("Recognized game: League of Legends"));
+  assert.equal(findAll(results, (el) => el.tagName === "button").length, 0);
+
+  harness.switchLanguage("es");
+
+  assert.ok(hasText("Sin perfil: la identidad del juego es desconocida."));
+  assert.ok(hasText("Sin perfil: la identidad del juego es ambigua."));
+  assert.ok(hasText("Sin perfil: no hay un perfil curado disponible para este juego."));
+  assert.ok(hasText("No reconocido (sin regla exacta)"));
+  assert.ok(hasText("No reconocido (ambiguo)"));
+  assert.ok(hasText("Juego reconocido: League of Legends"));
+});
+
+test("a library entry with an available profile previews only after its button is clicked", async () => {
+  const report = discoveryReportFixture([
+    { launcher: "steam", state: { state: "complete", entries: [discoveryEntryFixture()] } },
+    { launcher: "epic", state: { state: "not_installed" } },
+    { launcher: "gog", state: { state: "not_installed" } },
+    { launcher: "xbox", state: { state: "not_installed" } }
+  ]);
+  const harness = await libraryHarness(report, {
+    preview_profile: (args) =>
+      completed(
+        previewFixture({
+          profile_id: args.profileId,
+          catalog_version: args.profileId === "cs2" ? "0.2" : "0.1"
+        })
+      )
+  });
+  harness.elements.get("library-scan").click();
+  await settle();
+  const previewCallsForCs2 = () =>
+    harness.calls.filter(
+      (call) => call.command === "preview_profile" && call.args.profileId === "cs2"
+    );
+  assert.equal(previewCallsForCs2().length, 0);
+  const results = harness.elements.get("library-results");
+  const button = findAll(
+    results,
+    (el) => el.tagName === "button" && el.textContent === "Preview CS2"
+  )[0];
+  assert.ok(button, "the available profile renders a preview button");
+  assert.equal(harness.elements.get("catalog-version").textContent, "0.1");
+
+  button.click();
+  await settle();
+
+  const calls = previewCallsForCs2();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].args.profileId, "cs2");
+  assert.equal(harness.elements.get("catalog-version").textContent, "0.2");
+  assert.equal(
+    harness.elements.get("status").textContent,
+    "Preview generated from the live system."
+  );
+  const active = findAll(
+    harness.elements.get("profile-selector"),
+    (el) => el.tagName === "button" && el.classList.contains("active")
+  );
+  assert.equal(active.length, 1);
+  assert.equal(active[0].textContent, "CS2");
+});
+
+test("a library scan and profile selection only invokes allowed read-only commands", async () => {
+  const report = discoveryReportFixture([
+    { launcher: "steam", state: { state: "complete", entries: [discoveryEntryFixture()] } },
+    { launcher: "epic", state: { state: "not_installed" } },
+    { launcher: "gog", state: { state: "not_installed" } },
+    { launcher: "xbox", state: { state: "not_installed" } }
+  ]);
+  const harness = await libraryHarness(report);
+  const startIndex = harness.calls.length;
+  harness.elements.get("library-scan").click();
+  await settle();
+  const button = findAll(
+    harness.elements.get("library-results"),
+    (el) => el.tagName === "button"
+  )[0];
+  assert.ok(button);
+  button.click();
+  await settle();
+  const flowCalls = harness.calls.slice(startIndex);
+  const allowed = new Set([
+    "catalog_overview",
+    "preview_profile",
+    "recovery_status",
+    "scan_supported_launchers"
+  ]);
+  flowCalls.forEach((call) => {
+    assert.ok(allowed.has(call.command), "unexpected command: " + call.command);
+  });
+  assert.ok(flowCalls.some((call) => call.command === "scan_supported_launchers"));
+  assert.ok(flowCalls.some((call) => call.command === "preview_profile"));
+});
+
+test("a failed library scan reports the error detail and re-enables the scan button", async () => {
+  const harness = await libraryHarness(discoveryReportFixture([]), {
+    scan_supported_launchers: () => {
+      throw new Error("bridge down");
+    }
+  });
+  const scan = harness.elements.get("library-scan");
+  const status = harness.elements.get("library-status");
+  const results = harness.elements.get("library-results");
+
+  scan.click();
+  await settle();
+
+  assert.equal(status.textContent, "The library scan failed: Error: bridge down");
+  assert.equal(results.children.length, 0);
+  assert.equal(scan.disabled, false);
+
+  harness.switchLanguage("es");
+
+  assert.equal(status.textContent, "El análisis de bibliotecas falló: Error: bridge down");
+  assert.equal(results.children.length, 0);
+  assert.equal(scan.disabled, false);
+});
+
+test("a second library scan click is ignored while a scan is in flight", async () => {
+  let release;
+  const pending = new Promise((resolve) => {
+    release = resolve;
+  });
+  const report = discoveryReportFixture([
+    { launcher: "steam", state: { state: "not_installed" } }
+  ]);
+  const harness = await libraryHarness(undefined, {
+    scan_supported_launchers: () => pending.then(() => report)
+  });
+  const scan = harness.elements.get("library-scan");
+  const status = harness.elements.get("library-status");
+  const results = harness.elements.get("library-results");
+
+  scan.click();
+  assert.equal(scan.disabled, true);
+  assert.equal(status.textContent, "Scanning installed launchers.");
+  scan.click();
+  await settle();
+  assert.equal(scan.disabled, true);
+  assert.equal(
+    harness.calls.filter((call) => call.command === "scan_supported_launchers").length,
+    1
+  );
+
+  harness.switchLanguage("es");
+  assert.equal(status.textContent, "Analizando los lanzadores instalados.");
+  harness.switchLanguage("en");
+
+  release();
+  await settle();
+
+  assert.equal(scan.disabled, false);
+  assert.equal(status.textContent, "Scan complete.");
+  assert.equal(results.children.length, 1);
+  harness.switchLanguage("es");
+  assert.equal(status.textContent, "Análisis completado.");
+});
+
+test("unknown library contract values render fallback text in both languages", async () => {
+  const entry = discoveryEntryFixture({
+    display_name: "Mystery entry",
+    identity: { kind: "unrecognized", failure: "mystery_failure" },
+    profile: { status: "none", reason: "mystery_reason" }
+  });
+  const report = discoveryReportFixture([
+    { launcher: "steam", state: { state: "mystery_state" } },
+    { launcher: "epic", state: { state: "not_installed" } },
+    {
+      launcher: "gog",
+      state: {
+        state: "partial",
+        entries: [entry],
+        issues: [{ kind: "mystery_issue" }]
+      }
+    },
+    { launcher: "xbox", state: { state: "empty" } }
+  ]);
+  const harness = await libraryHarness(report);
+  harness.elements.get("library-scan").click();
+  await settle();
+  const results = harness.elements.get("library-results");
+  const hasText = (value) => findAll(results, (el) => el.textContent === value).length > 0;
+
+  assert.ok(hasText("mystery_state"));
+  assert.ok(hasText("Unrecognized (mystery_failure)"));
+  assert.ok(hasText("No profile is available for this entry."));
+  assert.ok(hasText("Unrecognized issue: mystery_issue"));
+
+  harness.switchLanguage("es");
+
+  assert.ok(hasText("mystery_state"));
+  assert.ok(hasText("No reconocido (mystery_failure)"));
+  assert.ok(hasText("No hay un perfil disponible para esta entrada."));
+  assert.ok(hasText("Problema no reconocido: mystery_issue"));
 });

@@ -16,6 +16,8 @@
     unknown: "platform-unknown"
   };
 
+  const launcherOrder = ["steam", "epic", "gog", "xbox"];
+
   const state = {
     language: "en",
     profileId: defaultProfileId,
@@ -23,6 +25,9 @@
     customProfiles: [],
     customActionCheckboxes: [],
     customStatus: null,
+    libraryReport: null,
+    libraryStatus: null,
+    libraryScanInFlight: false,
     preview: null,
     recovery: null,
     machine: null,
@@ -54,6 +59,9 @@
     profileEvidence: document.getElementById("profile-evidence"),
     actionList: document.getElementById("action-list"),
     guideList: document.getElementById("guide-list"),
+    libraryScan: document.getElementById("library-scan"),
+    libraryStatus: document.getElementById("library-status"),
+    libraryResults: document.getElementById("library-results"),
     customProfileName: document.getElementById("custom-profile-name"),
     customProfileId: document.getElementById("custom-profile-id"),
     customProfileActions: document.getElementById("custom-profile-actions"),
@@ -872,6 +880,284 @@
     (overview.guides || []).forEach((guide) => elements.guideList.append(renderGuide(guide)));
   }
 
+  function launcherName(launcher) {
+    const key = "library.launcher." + launcher;
+    return dictionary()[key] ? t(key) : String(launcher);
+  }
+
+  function gameName(game) {
+    const key = "library.game." + game;
+    return dictionary()[key] ? t(key) : String(game);
+  }
+
+  function unavailableReasonText(reason) {
+    const key = "library.reason." + reason;
+    return dictionary()[key] ? t(key) : String(reason);
+  }
+
+  function sourceStateText(launcherState) {
+    if (!launcherState) {
+      return t("value.unavailable");
+    }
+    const key = "library.state." + launcherState.state;
+    return dictionary()[key] ? t(key) : String(launcherState.state);
+  }
+
+  function entryDisplayName(entry) {
+    if (entry.display_name) {
+      return entry.display_name;
+    }
+    if (entry.identity && entry.identity.kind === "recognized") {
+      return gameName(entry.identity.game);
+    }
+    const launcherOrigin = (entry.origins || []).find((origin) => origin.kind === "launcher");
+    if (launcherOrigin) {
+      return launcherName(launcherOrigin.launcher);
+    }
+    return t("library.entry.unnamed");
+  }
+
+  function entryIdentityText(identity) {
+    if (!identity) {
+      return t("value.unavailable");
+    }
+    if (identity.kind === "recognized") {
+      return t("library.identity.recognized", { game: gameName(identity.game) });
+    }
+    if (identity.kind === "unrecognized") {
+      const key = "library.identity.unrecognized." + identity.failure;
+      if (dictionary()[key]) {
+        return t(key);
+      }
+      return t("library.identity.unrecognized.unknown", { failure: identity.failure });
+    }
+    return t("value.unavailable");
+  }
+
+  function entryLocationText(location) {
+    if (!location) {
+      return t("value.unavailable");
+    }
+    if (location.availability === "unreachable") {
+      return location.path + " (" + t("library.location.unreachable") + ")";
+    }
+    return location.path;
+  }
+
+  function originText(origin) {
+    if (!origin) {
+      return t("value.unavailable");
+    }
+    if (origin.kind === "launcher") {
+      const name = launcherName(origin.launcher);
+      if (origin.launcher_game_id === null || origin.launcher_game_id === undefined) {
+        return t("library.origin.launcherWithoutId", { launcher: name });
+      }
+      return t("library.origin.launcher", {
+        launcher: name,
+        gameId: origin.launcher_game_id
+      });
+    }
+    if (origin.kind === "manual_executable") {
+      return t("library.origin.manual_executable");
+    }
+    const key = "library.origin." + origin.kind;
+    return dictionary()[key] ? t(key) : String(origin.kind);
+  }
+
+  function profileReasonText(reason) {
+    const key = "library.profile.reason." + reason;
+    return dictionary()[key] ? t(key) : t("library.profile.reason.unknown");
+  }
+
+  function issueText(issue) {
+    if (!issue) {
+      return "";
+    }
+    if (issue.kind === "malformed_record") {
+      return t("library.issue.malformed_record", { record: issue.record });
+    }
+    if (issue.kind === "unreadable_record") {
+      return t("library.issue.unreadable_record", {
+        record: issue.record,
+        reason: unavailableReasonText(issue.reason)
+      });
+    }
+    if (issue.kind === "unreachable_location") {
+      return t("library.issue.unreachable_location", { record: issue.record });
+    }
+    if (issue.kind === "unsupported_record") {
+      return t("library.issue.unsupported_record", { record: issue.record });
+    }
+    if (issue.kind === "limited_coverage") {
+      return t("library.issue.limited_coverage", { scope: issue.scope });
+    }
+    return t("library.issue.unknown", { kind: issue.kind });
+  }
+
+  function renderLibraryEntry(entry) {
+    const card = document.createElement("article");
+    card.className = "card library-entry";
+
+    const head = document.createElement("header");
+    const titleGroup = document.createElement("div");
+    const eyebrow = document.createElement("span");
+    eyebrow.className = "eyebrow";
+    eyebrow.textContent = entryIdentityText(entry.identity);
+    const title = document.createElement("h3");
+    title.textContent = entryDisplayName(entry);
+    titleGroup.append(eyebrow, title);
+    head.append(titleGroup);
+
+    const facts = document.createElement("dl");
+    facts.className = "fact-grid compact";
+    appendFact(facts, t("library.location"), entryLocationText(entry.location));
+    appendFact(
+      facts,
+      t("library.origins"),
+      (entry.origins || []).map(originText).join(" · ")
+    );
+    card.append(head, facts);
+
+    const profile = entry.profile;
+    if (profile && profile.status === "available") {
+      const controls = document.createElement("div");
+      controls.className = "action-controls";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "button";
+      button.textContent = t("library.profile.select", {
+        profileId: profileName(profile.profile_id)
+      });
+      button.addEventListener("click", () => selectProfile(profile.profile_id));
+      const available = document.createElement("p");
+      available.className = "action-consent";
+      available.textContent = t("library.profile.available", {
+        profileId: profileName(profile.profile_id)
+      });
+      controls.append(button, available);
+      card.append(controls);
+    } else {
+      const reason = document.createElement("p");
+      reason.className = "reason";
+      reason.textContent = profileReasonText(profile ? profile.reason : null);
+      card.append(reason);
+    }
+    return card;
+  }
+
+  function renderLibrarySource(source) {
+    const card = document.createElement("article");
+    card.className = "card library-source";
+    const launcherState = source.state || {};
+
+    const head = document.createElement("header");
+    const title = document.createElement("h3");
+    title.textContent = launcherName(source.launcher);
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    badge.textContent = sourceStateText(launcherState);
+    head.append(title, badge);
+    card.append(head);
+
+    if (launcherState.state === "complete" || launcherState.state === "partial") {
+      const entries = document.createElement("div");
+      entries.className = "mt-3 grid gap-3";
+      (launcherState.entries || []).forEach((entry) =>
+        entries.append(renderLibraryEntry(entry))
+      );
+      card.append(entries);
+    }
+
+    const issueLines = [];
+    if (launcherState.state === "unavailable") {
+      issueLines.push(
+        t("library.issue.unavailable", {
+          reason: unavailableReasonText(launcherState.reason)
+        })
+      );
+    }
+    if (launcherState.state === "partial") {
+      (launcherState.issues || []).forEach((issue) => issueLines.push(issueText(issue)));
+    }
+    if (issueLines.length > 0) {
+      const issueTitle = document.createElement("p");
+      issueTitle.className =
+        "mt-3 text-label font-semibold uppercase tracking-[0.05em] text-muted";
+      issueTitle.textContent = t("library.issues");
+      const list = document.createElement("div");
+      list.className = "mt-2 grid gap-2";
+      issueLines.forEach((line) => {
+        const item = document.createElement("p");
+        item.className = "reason";
+        item.textContent = line;
+        list.append(item);
+      });
+      card.append(issueTitle, list);
+    }
+    return card;
+  }
+
+  function renderLibrary() {
+    if (!elements.libraryResults) {
+      return;
+    }
+    elements.libraryResults.replaceChildren();
+    const report = state.libraryReport;
+    if (!report || !Array.isArray(report.sources)) {
+      return;
+    }
+    launcherOrder.forEach((launcher) => {
+      const source = report.sources.find((candidate) => candidate.launcher === launcher);
+      if (source) {
+        elements.libraryResults.append(renderLibrarySource(source));
+      }
+    });
+  }
+
+  function renderLibraryStatus() {
+    if (!elements.libraryStatus) {
+      return;
+    }
+    const status = state.libraryStatus;
+    elements.libraryStatus.textContent =
+      status && status.key ? t(status.key, status.params || {}) : "";
+  }
+
+  function renderLibraryScanAvailability() {
+    if (!elements.libraryScan) {
+      return;
+    }
+    elements.libraryScan.disabled = state.libraryScanInFlight;
+  }
+
+  async function scanLibraries() {
+    if (!invoke || state.libraryScanInFlight) {
+      return;
+    }
+    state.libraryScanInFlight = true;
+    state.libraryStatus = { key: "library.scanning", params: {} };
+    renderLibraryStatus();
+    renderLibraryScanAvailability();
+    try {
+      const report = await invoke("scan_supported_launchers");
+      state.libraryReport =
+        report && Array.isArray(report.sources) ? report : { sources: [] };
+      state.libraryStatus = { key: "library.scanComplete", params: {} };
+    } catch (error) {
+      state.libraryReport = null;
+      state.libraryStatus = {
+        key: "library.scanFailed",
+        params: { detail: String(error) }
+      };
+    } finally {
+      state.libraryScanInFlight = false;
+      renderLibrary();
+      renderLibraryStatus();
+      renderLibraryScanAvailability();
+    }
+  }
+
   function renderProfileRun() {
     const machine = state.machine;
     const info = switchInfo();
@@ -1324,6 +1610,8 @@
     renderCustomProfileList();
     renderCustomProfileStatus();
     renderPreview();
+    renderLibrary();
+    renderLibraryStatus();
     renderProfileRun();
     renderChange();
     renderRecovery();
@@ -2213,6 +2501,7 @@
   }
 
   elements.refresh.addEventListener("click", () => loadPreview());
+  elements.libraryScan.addEventListener("click", scanLibraries);
   elements.apply.addEventListener("click", applyPreview);
   elements.undo.addEventListener("click", undoChange);
   elements.restoreAnyway.addEventListener("click", restoreAnyway);
