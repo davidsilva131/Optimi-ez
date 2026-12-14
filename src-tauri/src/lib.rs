@@ -70,6 +70,11 @@ fn scan_supported_launchers() -> optimi_domain::discovery::GameDiscoveryReport {
 }
 
 #[tauri::command]
+fn pick_game_executable() -> optimi_domain::discovery::ManualSelectionResult {
+    discovery::manual::pick_game_executable()
+}
+
+#[tauri::command]
 fn list_custom_profiles(state: State<'_, AppState>) -> Vec<CustomProfileSummary> {
     state
         .custom_profiles
@@ -409,6 +414,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             catalog_overview,
             scan_supported_launchers,
+            pick_game_executable,
             list_custom_profiles,
             save_custom_profile,
             export_custom_profile,

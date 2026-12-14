@@ -15,3 +15,8 @@ quick-xml = "0.38"
 optimi-domain = { workspace = true }
 optimi-ipc = { workspace = true }
 optimi-windows = { workspace = true }
+sha2 = { workspace = true }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Controls_Dialogs"] }
+
+[dev-dependencies]
+optimi-domain = { workspace = true, features = ["test-support"] }

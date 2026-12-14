@@ -4,8 +4,10 @@ use optimi_domain::catalog::{Catalog, Profile, ProfileKind};
 use optimi_domain::discovery::{
     EntryOrigin, GameDiscoveryEntry, GameDiscoveryReport, GameId, GameIdentity, IdentityFailure,
     IdentityRule, LauncherId, LauncherObservation, LauncherScan, LauncherState,
-    LocationAvailability, NoProfileReason, ObservedLocation, ProfileAvailability, SourceIssue,
-    UnavailableReason, merge_duplicate_entries, resolve_identity, resolve_profile,
+    LocationAvailability, LocationKind, MANUAL_IDENTITY_RULES, ManualExecutableEvidence,
+    ManualIdentityRule, ManualSelectionFailure, ManualSelectionResult, NoProfileReason,
+    ObservedLocation, ProfileAvailability, SourceIssue, UnavailableReason, merge_duplicate_entries,
+    resolve_identity, resolve_manual_entry, resolve_manual_identity, resolve_profile,
 };
 use optimi_domain::id::ProfileId;
 use optimi_domain::model::{Evidence, MeasurementStatus};
@@ -354,6 +356,221 @@ fn an_unreachable_location_stays_explicit_in_its_entry() {
         entries[0].location.availability,
         LocationAvailability::Unreachable
     );
+}
+
+const MANUAL_SHA256: &str = "00000000000000000000000000000000000000000000000000000000000000aa";
+
+#[test]
+fn manual_exact_evidence_rule_resolves_to_the_same_game_profile_as_launcher_discovery() {
+    let evidence = ManualExecutableEvidence::PortableExecutable {
+        sha256: MANUAL_SHA256.to_owned(),
+    };
+    let rules = [ManualIdentityRule {
+        sha256: MANUAL_SHA256,
+        game: GameId::Cs2,
+    }];
+    let path = PathBuf::from(r"C:\Games\Unrelated folder\mystery.exe");
+
+    let entry = resolve_manual_entry(path.clone(), &evidence, &rules, &Catalog::embedded());
+
+    assert_eq!(
+        entry.identity,
+        GameIdentity::Recognized { game: GameId::Cs2 }
+    );
+    assert_eq!(entry.display_name, None);
+    assert_eq!(entry.location.path, path);
+    assert_eq!(entry.location.kind, LocationKind::Executable);
+    assert_eq!(entry.location.availability, LocationAvailability::Reachable);
+    assert_eq!(entry.origins, vec![EntryOrigin::ManualExecutable]);
+    assert_eq!(
+        entry.profile,
+        ProfileAvailability::Available {
+            profile_id: ProfileId::parse("cs2").expect("the profile id is valid")
+        }
+    );
+
+    let report = GameDiscoveryReport::assemble(
+        vec![LauncherScan::records(
+            LauncherId::Steam,
+            vec![observation(LauncherId::Steam, Some("730"), r"C:\Games\CS2")],
+            Vec::new(),
+        )],
+        &Catalog::embedded(),
+    );
+    let launcher_entries = steam_entries(&report);
+    assert_eq!(launcher_entries.len(), 1);
+    assert_eq!(entry.profile, launcher_entries[0].profile);
+}
+
+#[test]
+fn manual_selection_without_a_matching_rule_stays_unrecognized_for_a_game_like_path() {
+    let evidence = ManualExecutableEvidence::PortableExecutable {
+        sha256: MANUAL_SHA256.to_owned(),
+    };
+    let path = PathBuf::from(r"C:\Riot Games\VALORANT\live\VALORANT.exe");
+
+    let entry = resolve_manual_entry(
+        path.clone(),
+        &evidence,
+        MANUAL_IDENTITY_RULES,
+        &Catalog::embedded(),
+    );
+
+    assert_eq!(
+        entry.identity,
+        GameIdentity::Unrecognized {
+            failure: IdentityFailure::NoExactRule
+        }
+    );
+    assert_eq!(
+        entry.profile,
+        ProfileAvailability::None {
+            reason: NoProfileReason::UnknownIdentity
+        }
+    );
+    assert_eq!(entry.location.path, path);
+    assert_eq!(entry.origins, vec![EntryOrigin::ManualExecutable]);
+
+    let mismatched = [ManualIdentityRule {
+        sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        game: GameId::Cs2,
+    }];
+    assert_eq!(
+        resolve_manual_identity(&evidence, &mismatched),
+        GameIdentity::Unrecognized {
+            failure: IdentityFailure::NoExactRule
+        }
+    );
+}
+
+#[test]
+fn manual_conflicting_evidence_rules_are_ambiguous_and_yield_no_profile() {
+    let evidence = ManualExecutableEvidence::PortableExecutable {
+        sha256: MANUAL_SHA256.to_owned(),
+    };
+    let rules = [
+        ManualIdentityRule {
+            sha256: MANUAL_SHA256,
+            game: GameId::Cs2,
+        },
+        ManualIdentityRule {
+            sha256: MANUAL_SHA256,
+            game: GameId::Lol,
+        },
+    ];
+
+    assert_eq!(
+        resolve_manual_identity(&evidence, &rules),
+        GameIdentity::Unrecognized {
+            failure: IdentityFailure::Ambiguous
+        }
+    );
+    let entry = resolve_manual_entry(
+        PathBuf::from(r"C:\Games\Conflicting\game.exe"),
+        &evidence,
+        &rules,
+        &Catalog::embedded(),
+    );
+    assert_eq!(
+        entry.identity,
+        GameIdentity::Unrecognized {
+            failure: IdentityFailure::Ambiguous
+        }
+    );
+    assert_eq!(
+        entry.profile,
+        ProfileAvailability::None {
+            reason: NoProfileReason::AmbiguousIdentity
+        }
+    );
+
+    let repeated_same_game = [rules[0], rules[0]];
+    assert_eq!(
+        resolve_manual_identity(&evidence, &repeated_same_game),
+        GameIdentity::Recognized { game: GameId::Cs2 }
+    );
+}
+
+#[test]
+fn manual_recognized_game_without_curated_profile_never_falls_back_to_base_profiles() {
+    let catalog = Catalog::new(
+        "test",
+        Vec::new(),
+        vec![
+            profile("competitive", ProfileKind::Base),
+            profile("story", ProfileKind::Base),
+        ],
+    );
+    let evidence = ManualExecutableEvidence::PortableExecutable {
+        sha256: MANUAL_SHA256.to_owned(),
+    };
+    let rules = [ManualIdentityRule {
+        sha256: MANUAL_SHA256,
+        game: GameId::Cs2,
+    }];
+
+    let entry = resolve_manual_entry(
+        PathBuf::from(r"C:\Games\CS2\game.exe"),
+        &evidence,
+        &rules,
+        &catalog,
+    );
+
+    assert_eq!(
+        entry.identity,
+        GameIdentity::Recognized { game: GameId::Cs2 }
+    );
+    assert_eq!(
+        entry.profile,
+        ProfileAvailability::None {
+            reason: NoProfileReason::NoCuratedProfile
+        }
+    );
+}
+
+#[test]
+fn manual_selection_results_serialize_distinct_statuses_and_failures() {
+    let cancelled =
+        serde_json::to_value(ManualSelectionResult::Cancelled).expect("the result serializes");
+    let picker_failed = serde_json::to_value(ManualSelectionResult::PickerFailed { code: 1 })
+        .expect("the result serializes");
+    let inaccessible = serde_json::to_value(ManualSelectionResult::Failed {
+        path: PathBuf::from(r"C:\Games\locked.exe"),
+        failure: ManualSelectionFailure::Inaccessible {
+            reason: UnavailableReason::PermissionDenied,
+        },
+    })
+    .expect("the result serializes");
+    let malformed = serde_json::to_value(ManualSelectionResult::Failed {
+        path: PathBuf::from(r"C:\Games\broken.exe"),
+        failure: ManualSelectionFailure::Malformed,
+    })
+    .expect("the result serializes");
+    let resolved = serde_json::to_value(ManualSelectionResult::Resolved {
+        entry: resolve_manual_entry(
+            PathBuf::from(r"C:\Games\game.exe"),
+            &ManualExecutableEvidence::PortableExecutable {
+                sha256: MANUAL_SHA256.to_owned(),
+            },
+            &[],
+            &Catalog::embedded(),
+        ),
+    })
+    .expect("the result serializes");
+
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(picker_failed["status"], "picker_failed");
+    assert_eq!(picker_failed["code"], 1);
+    assert_eq!(inaccessible["status"], "failed");
+    assert_eq!(inaccessible["path"], r"C:\Games\locked.exe");
+    assert_eq!(inaccessible["failure"]["kind"], "inaccessible");
+    assert_eq!(inaccessible["failure"]["reason"], "permission_denied");
+    assert_eq!(malformed["failure"]["kind"], "malformed");
+    assert_eq!(resolved["status"], "resolved");
+    assert_eq!(resolved["entry"]["identity"]["kind"], "unrecognized");
+    assert_eq!(resolved["entry"]["origins"][0]["kind"], "manual_executable");
+    assert_eq!(resolved["entry"]["location"]["path"], r"C:\Games\game.exe");
+    assert_eq!(resolved["entry"]["profile"]["status"], "none");
 }
 
 #[test]

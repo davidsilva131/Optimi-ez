@@ -28,6 +28,9 @@
     libraryReport: null,
     libraryStatus: null,
     libraryScanInFlight: false,
+    manualSelection: null,
+    manualStatus: null,
+    manualPickInFlight: false,
     preview: null,
     recovery: null,
     machine: null,
@@ -62,6 +65,9 @@
     libraryScan: document.getElementById("library-scan"),
     libraryStatus: document.getElementById("library-status"),
     libraryResults: document.getElementById("library-results"),
+    manualPick: document.getElementById("manual-pick"),
+    manualStatus: document.getElementById("manual-status"),
+    manualResult: document.getElementById("manual-result"),
     customProfileName: document.getElementById("custom-profile-name"),
     customProfileId: document.getElementById("custom-profile-id"),
     customProfileActions: document.getElementById("custom-profile-actions"),
@@ -202,11 +208,27 @@
       : 0;
   }
 
+  function otherActiveProfileOwnsChanges() {
+    const machine = state.machine;
+    if (!machine || !machine.run) {
+      return false;
+    }
+    if (!(machine.managed_transactions || []).length) {
+      return false;
+    }
+    return machine.run.profile_id !== state.profileId;
+  }
+
   function writesAllowed() {
     if (!state.preview || !state.recovery) {
       return false;
     }
-    if (restoringPrevious() || legacyChangeCount() > 0) {
+    if (
+      state.preview.profile_id !== state.profileId ||
+      restoringPrevious() ||
+      legacyChangeCount() > 0 ||
+      otherActiveProfileOwnsChanges()
+    ) {
       return false;
     }
     return state.recovery.writes_permitted && state.recovery.pending_transactions.length === 0;
@@ -914,6 +936,9 @@
     if (launcherOrigin) {
       return launcherName(launcherOrigin.launcher);
     }
+    if ((entry.origins || []).some((origin) => origin.kind === "manual_executable")) {
+      return t("library.origin.manual_executable");
+    }
     return t("library.entry.unnamed");
   }
 
@@ -995,7 +1020,7 @@
     return t("library.issue.unknown", { kind: issue.kind });
   }
 
-  function renderLibraryEntry(entry) {
+  function renderLibraryEntry(entry, previewProfile = selectProfile) {
     const card = document.createElement("article");
     card.className = "card library-entry";
 
@@ -1029,7 +1054,7 @@
       button.textContent = t("library.profile.select", {
         profileId: profileName(profile.profile_id)
       });
-      button.addEventListener("click", () => selectProfile(profile.profile_id));
+      button.addEventListener("click", () => previewProfile(profile.profile_id));
       const available = document.createElement("p");
       available.className = "action-consent";
       available.textContent = t("library.profile.available", {
@@ -1155,6 +1180,164 @@
       renderLibrary();
       renderLibraryStatus();
       renderLibraryScanAvailability();
+    }
+  }
+
+  function manualFailureText(failure) {
+    if (!failure) {
+      return t("manual.failure.unknown", { detail: t("value.unavailable") });
+    }
+    if (failure.kind === "inaccessible") {
+      return t("manual.failure.inaccessible", {
+        reason: unavailableReasonText(failure.reason)
+      });
+    }
+    if (failure.kind === "malformed") {
+      return t("manual.failure.malformed");
+    }
+    if (failure.kind === "not_executable") {
+      return t("manual.failure.not_executable");
+    }
+    return t("manual.failure.unknown", { detail: String(failure.kind || failure) });
+  }
+
+  function renderManualFailure(selection) {
+    const card = document.createElement("article");
+    card.className = "card";
+    const head = document.createElement("header");
+    const titleGroup = document.createElement("div");
+    const eyebrow = document.createElement("span");
+    eyebrow.className = "eyebrow";
+    eyebrow.textContent = t("manual.title");
+    const title = document.createElement("h3");
+    title.textContent = t("manual.failureTitle");
+    titleGroup.append(eyebrow, title);
+    head.append(titleGroup);
+    const facts = document.createElement("dl");
+    facts.className = "fact-grid compact";
+    appendFact(facts, t("manual.selectedPath"), selection.path || t("value.unavailable"));
+    const controls = document.createElement("div");
+    controls.className = "action-controls";
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "button";
+    retry.textContent = t("manual.retry");
+    retry.addEventListener("click", pickManualExecutable);
+    const back = document.createElement("button");
+    back.type = "button";
+    back.className = "button";
+    back.textContent = t("manual.returnToLibrary");
+    back.addEventListener("click", returnToLauncherDiscovery);
+    controls.append(retry, back);
+    card.append(head, facts, controls);
+    return card;
+  }
+
+  function renderManualResult() {
+    if (!elements.manualResult) {
+      return;
+    }
+    elements.manualResult.replaceChildren();
+    const selection = state.manualSelection;
+    if (!selection) {
+      return;
+    }
+    if (selection.status === "resolved" && selection.entry) {
+      elements.manualResult.append(
+        renderLibraryEntry(selection.entry, previewManualProfile)
+      );
+      return;
+    }
+    if (selection.status === "failed") {
+      elements.manualResult.append(renderManualFailure(selection));
+    }
+  }
+
+  function renderManualStatus() {
+    if (!elements.manualStatus) {
+      return;
+    }
+    const status = state.manualStatus;
+    if (status && status.failure) {
+      elements.manualStatus.textContent = manualFailureText(status.failure);
+      return;
+    }
+    elements.manualStatus.textContent =
+      status && status.key ? t(status.key, status.params || {}) : "";
+  }
+
+  function renderManualAvailability() {
+    if (!elements.manualPick) {
+      return;
+    }
+    elements.manualPick.disabled = state.manualPickInFlight;
+  }
+
+  function returnToLauncherDiscovery() {
+    state.manualSelection = null;
+    state.manualStatus = { key: "manual.returned", params: {} };
+    renderManualResult();
+    renderManualStatus();
+    if (elements.libraryScan && typeof elements.libraryScan.focus === "function") {
+      elements.libraryScan.focus();
+    }
+    if (
+      elements.libraryScan &&
+      typeof elements.libraryScan.scrollIntoView === "function"
+    ) {
+      elements.libraryScan.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  async function pickManualExecutable() {
+    if (!invoke || state.manualPickInFlight) {
+      return;
+    }
+    state.manualPickInFlight = true;
+    state.manualStatus = { key: "manual.choosing", params: {} };
+    renderManualStatus();
+    renderManualAvailability();
+    try {
+      const result = await invoke("pick_game_executable");
+      if (result && result.status === "cancelled") {
+        state.manualStatus = { key: "manual.cancelled", params: {} };
+        return;
+      }
+      if (result && result.status === "picker_failed") {
+        state.manualStatus = {
+          key: "manual.pickerFailed",
+          params: { code: result.code }
+        };
+        return;
+      }
+      if (result && result.status === "resolved" && result.entry) {
+        state.manualSelection = { status: "resolved", entry: result.entry };
+        state.manualStatus = { key: "manual.selected", params: {} };
+        return;
+      }
+      if (result && result.status === "failed") {
+        state.manualSelection = {
+          status: "failed",
+          path: result.path,
+          failure: result.failure
+        };
+        state.manualStatus = { failure: result.failure };
+        return;
+      }
+      state.manualStatus = {
+        key: "manual.unexpected",
+        params: { detail: String(result && result.status) }
+      };
+    } catch (error) {
+      state.manualStatus = {
+        key: "manual.requestFailed",
+        params: { detail: String(error) }
+      };
+    } finally {
+      state.manualPickInFlight = false;
+      renderManualResult();
+      renderManualStatus();
+      renderManualAvailability();
     }
   }
 
@@ -1462,6 +1645,23 @@
     loadPreview();
   }
 
+  function previewManualProfile(profileId) {
+    if (busy()) {
+      return;
+    }
+    state.profileId = profileId;
+    state.preview = null;
+    state.switchPreview = null;
+    state.switchTargetId = null;
+    state.switchReport = null;
+    state.switchResult = null;
+    state.restoreAllMode = false;
+    renderProfileSelector();
+    renderPreview();
+    renderProfileRun();
+    return loadPreview();
+  }
+
   function changeServiceText(change) {
     return change.service || actionName(change.action_id);
   }
@@ -1612,6 +1812,8 @@
     renderPreview();
     renderLibrary();
     renderLibraryStatus();
+    renderManualResult();
+    renderManualStatus();
     renderProfileRun();
     renderChange();
     renderRecovery();
@@ -1890,12 +2092,16 @@
       setStatus("status.bridgeUnavailable");
       return;
     }
+    const requestedProfileId = state.profileId;
     if (!quiet) {
       setStatus("status.loading");
       elements.apply.disabled = true;
     }
     try {
-      const outcome = await invoke("preview_profile", { profileId: state.profileId });
+      const outcome = await invoke("preview_profile", { profileId: requestedProfileId });
+      if (state.profileId !== requestedProfileId) {
+        return;
+      }
       if (outcome.outcome === "completed") {
         state.preview = outcome.payload;
         renderPreview();
@@ -1922,6 +2128,9 @@
         }
       }
     } catch (error) {
+      if (state.profileId !== requestedProfileId) {
+        return;
+      }
       state.preview = null;
       renderPreview();
       if (!quiet) {
@@ -2502,6 +2711,7 @@
 
   elements.refresh.addEventListener("click", () => loadPreview());
   elements.libraryScan.addEventListener("click", scanLibraries);
+  elements.manualPick.addEventListener("click", pickManualExecutable);
   elements.apply.addEventListener("click", applyPreview);
   elements.undo.addEventListener("click", undoChange);
   elements.restoreAnyway.addEventListener("click", restoreAnyway);

@@ -20,6 +20,9 @@ const elementIds = [
   "library-scan",
   "library-status",
   "library-results",
+  "manual-pick",
+  "manual-status",
+  "manual-result",
   "refresh",
   "apply",
   "change-summary",
@@ -2427,4 +2430,617 @@ test("unknown library contract values render fallback text in both languages", a
   assert.ok(hasText("No reconocido (mystery_failure)"));
   assert.ok(hasText("No hay un perfil disponible para esta entrada."));
   assert.ok(hasText("Problema no reconocido: mystery_issue"));
+});
+
+function manualEntryFixture(overrides = {}) {
+  return discoveryEntryFixture({
+    display_name: null,
+    location: {
+      path: "C:/Games/Unrelated folder/mystery.exe",
+      kind: { kind: "executable" },
+      availability: "reachable"
+    },
+    origins: [{ kind: "manual_executable" }],
+    ...overrides
+  });
+}
+
+function manualHarness(handler, handlers = {}) {
+  return createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: (args) => completed(previewFixture({ profile_id: args.profileId })),
+    recovery_status: completed(recoveryStatus()),
+    profile_status: completed(machineFixture()),
+    list_custom_profiles: [],
+    scan_supported_launchers: discoveryReportFixture([
+      { launcher: "steam", state: { state: "not_installed" } },
+      { launcher: "epic", state: { state: "not_installed" } },
+      { launcher: "gog", state: { state: "not_installed" } },
+      { launcher: "xbox", state: { state: "not_installed" } }
+    ]),
+    pick_game_executable: handler,
+    ...handlers
+  });
+}
+
+test("manual picker cancellation keeps the existing selection and creates no game entry", async () => {
+  let response = {
+    status: "resolved",
+    entry: manualEntryFixture()
+  };
+  const harness = await manualHarness(() => response);
+  const pick = harness.elements.get("manual-pick");
+  const status = harness.elements.get("manual-status");
+  const result = harness.elements.get("manual-result");
+
+  pick.click();
+  await settle();
+  assert.equal(result.children.length, 1);
+  const hasText = (value) => findAll(result, (el) => el.textContent === value).length > 0;
+  assert.ok(hasText("Recognized game: CS2"));
+  assert.equal(
+    status.textContent,
+    "Executable inspected read-only. Nothing was applied or launched."
+  );
+
+  response = { status: "cancelled" };
+  pick.click();
+  await settle();
+
+  assert.equal(result.children.length, 1);
+  assert.ok(hasText("Recognized game: CS2"));
+  assert.equal(
+    status.textContent,
+    "Selection cancelled. No game entry was created or changed."
+  );
+  harness.switchLanguage("es");
+  assert.equal(
+    status.textContent,
+    "Selección cancelada. No se creó ni cambió ninguna entrada de juego."
+  );
+  assert.equal(result.children.length, 1);
+  assert.ok(hasText("Juego reconocido: CS2"));
+  const picked = harness.calls.filter((call) => call.command === "pick_game_executable");
+  assert.equal(picked.length, 2);
+  assert.equal(
+    harness.calls.filter((call) => call.command === "begin_profile_run").length,
+    0
+  );
+});
+
+test("manual picker error is reported distinctly without creating a game entry", async () => {
+  const harness = await manualHarness(() => ({ status: "picker_failed", code: 1 }));
+  const pick = harness.elements.get("manual-pick");
+  const status = harness.elements.get("manual-status");
+  const result = harness.elements.get("manual-result");
+  const previewCallsBefore = harness.calls.filter(
+    (call) => call.command === "preview_profile"
+  ).length;
+
+  pick.click();
+  await settle();
+
+  assert.equal(
+    status.textContent,
+    "The executable picker failed (code 1). No game or profile was created."
+  );
+  assert.equal(result.children.length, 0);
+  assert.equal(
+    harness.calls.filter((call) => call.command === "preview_profile").length,
+    previewCallsBefore
+  );
+  assert.equal(
+    harness.calls.filter((call) => call.command === "begin_profile_run").length,
+    0
+  );
+
+  harness.switchLanguage("es");
+  assert.equal(
+    status.textContent,
+    "El selector de ejecutables falló (código 1). No se creó ningún juego ni perfil."
+  );
+  assert.equal(result.children.length, 0);
+});
+
+test("manual selection renders exact identity and opens the curated preview only on explicit action", async () => {
+  const path = "C:/Games/Unrelated folder/mystery.exe";
+  const entry = manualEntryFixture({
+    location: {
+      path,
+      kind: { kind: "executable" },
+      availability: "reachable"
+    },
+    profile: { status: "available", profile_id: "cs2" }
+  });
+  const harness = await manualHarness(async () => ({ status: "resolved", entry }), {
+    recovery_status: completed(recoveryStatus({ writesPermitted: true }))
+  });
+  const pick = harness.elements.get("manual-pick");
+  const status = harness.elements.get("manual-status");
+  const result = harness.elements.get("manual-result");
+  const previewCallsForCs2 = () =>
+    harness.calls.filter(
+      (call) => call.command === "preview_profile" && call.args.profileId === "cs2"
+    );
+
+  assert.equal(previewCallsForCs2().length, 0);
+  pick.click();
+  await settle();
+
+  assert.equal(
+    status.textContent,
+    "Executable inspected read-only. Nothing was applied or launched."
+  );
+  let hasText = (value) => findAll(result, (el) => el.textContent === value).length > 0;
+  assert.ok(hasText("Recognized game: CS2"));
+  assert.ok(hasText("Manual executable"));
+  assert.ok(hasText(path));
+  assert.ok(hasText("Profile CS2 is available."));
+  assert.equal(hasText("Steam (730)"), false);
+  assert.equal(previewCallsForCs2().length, 0);
+
+  harness.switchLanguage("es");
+  assert.equal(
+    status.textContent,
+    "Ejecutable inspeccionado en solo lectura. No se aplicó ni se inició nada."
+  );
+  hasText = (value) => findAll(result, (el) => el.textContent === value).length > 0;
+  assert.ok(hasText("Juego reconocido: CS2"));
+  assert.ok(hasText("Ejecutable manual"));
+  assert.ok(hasText("El perfil CS2 está disponible."));
+  assert.ok(
+    findAll(
+      result,
+      (el) => el.tagName === "button" && el.textContent === "Vista previa de CS2"
+    ).length === 1
+  );
+  assert.equal(previewCallsForCs2().length, 0);
+
+  harness.switchLanguage("en");
+  const button = findAll(
+    result,
+    (el) => el.tagName === "button" && el.textContent === "Preview CS2"
+  )[0];
+  assert.ok(button);
+  button.click();
+  await settle();
+
+  const calls = previewCallsForCs2();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].args.profileId, "cs2");
+  assert.equal(harness.elements.get("apply").disabled, false);
+  assert.equal(actionApplyButton(harness, "diagtrack-privacy").disabled, false);
+  const forbidden = [
+    "begin_profile_run",
+    "apply_preview",
+    "apply_preview_action",
+    "apply_profile_action",
+    "begin_profile_switch",
+    "complete_profile_switch",
+    "restore_transaction",
+    "restore_all_managed_changes",
+    "save_custom_profile"
+  ];
+  forbidden.forEach((command) => {
+    assert.equal(
+      harness.calls.filter((call) => call.command === command).length,
+      0,
+      "unexpected command: " + command
+    );
+  });
+});
+
+test("manual entry preview loads preview_profile without starting the profile switch flow", async () => {
+  const entry = manualEntryFixture({
+    profile: { status: "available", profile_id: "cs2" }
+  });
+  const harness = await manualHarness(
+    async () => ({ status: "resolved", entry }),
+    {
+      profile_status: completed(
+        machineFixture({
+          run: runFixture({ result: "verified" }),
+          managed: [
+            {
+              transaction_id: "tx-1",
+              action_id: "diagtrack-privacy",
+              state: "verified"
+            }
+          ]
+        })
+      ),
+      recovery_status: completed(recoveryStatus({ writesPermitted: true }))
+    }
+  );
+  const pick = harness.elements.get("manual-pick");
+  const result = harness.elements.get("manual-result");
+
+  pick.click();
+  await settle();
+
+  const previewButton = findAll(
+    result,
+    (element) => element.tagName === "button" && element.textContent === "Preview CS2"
+  )[0];
+  assert.ok(previewButton);
+  previewButton.click();
+  await settle();
+
+  const cs2Previews = harness.calls.filter(
+    (call) => call.command === "preview_profile" && call.args.profileId === "cs2"
+  );
+  assert.equal(cs2Previews.length, 1);
+  const apply = harness.elements.get("apply");
+  const actionApply = actionApplyButton(harness, "diagtrack-privacy");
+  assert.equal(apply.disabled, true);
+  assert.equal(actionApply.disabled, true);
+  apply.click();
+  actionApply.click();
+  await settle();
+  const forbidden = [
+    "preview_restore_all",
+    "begin_profile_run",
+    "begin_profile_switch",
+    "apply_preview",
+    "apply_preview_action",
+    "apply_profile_action",
+    "restore_transaction",
+    "restore_all_managed_changes"
+  ];
+  forbidden.forEach((command) => {
+    assert.equal(
+      harness.calls.filter((call) => call.command === command).length,
+      0,
+      "unexpected command: " + command
+    );
+  });
+});
+
+test("a stale manual preview response is discarded after the selection changes", async () => {
+  let releaseCs2Preview;
+  let releaseCompetitivePreview;
+  const cs2Preview = new Promise((resolve) => {
+    releaseCs2Preview = resolve;
+  });
+  const competitivePreview = new Promise((resolve) => {
+    releaseCompetitivePreview = resolve;
+  });
+  let competitiveRequests = 0;
+  const entry = manualEntryFixture({
+    profile: { status: "available", profile_id: "cs2" }
+  });
+  const harness = await manualHarness(async () => ({ status: "resolved", entry }), {
+    recovery_status: completed(recoveryStatus({ writesPermitted: true })),
+    preview_profile: (args) => {
+      if (args.profileId === "cs2") {
+        return cs2Preview;
+      }
+      competitiveRequests += 1;
+      return competitiveRequests === 1
+        ? completed(
+            previewFixture({
+              id: "preview-competitive",
+              profile_id: "competitive",
+              catalog_version: "0.1"
+            })
+          )
+        : competitivePreview;
+    }
+  });
+  const pick = harness.elements.get("manual-pick");
+  const result = harness.elements.get("manual-result");
+  const selector = harness.elements.get("profile-selector");
+
+  pick.click();
+  await settle();
+  const previewCs2 = findAll(
+    result,
+    (element) => element.tagName === "button" && element.textContent === "Preview CS2"
+  )[0];
+  assert.ok(previewCs2);
+  previewCs2.click();
+  await settle();
+
+  const competitiveButton = findAll(
+    selector,
+    (element) => element.tagName === "button" && element.textContent === "Competitive"
+  )[0];
+  competitiveButton.click();
+  await settle();
+
+  releaseCs2Preview(
+    completed(
+      previewFixture({
+        id: "preview-cs2",
+        profile_id: "cs2",
+        catalog_version: "0.2",
+        actions: [gameDvrActionFixture()]
+      })
+    )
+  );
+  await settle();
+
+  const active = findAll(
+    selector,
+    (element) => element.tagName === "button" && element.classList.contains("active")
+  );
+  assert.equal(active.length, 1);
+  assert.equal(active[0].textContent, "Competitive");
+  assert.equal(harness.elements.get("catalog-version").textContent, "");
+  assert.equal(harness.elements.get("action-list").children.length, 0);
+  assert.equal(harness.elements.get("apply").disabled, true);
+  assert.equal(
+    findAll(harness.elements.get("action-list"), (element) => element.tagName === "button").length,
+    0
+  );
+
+  harness.elements.get("apply").click();
+  await settle();
+
+  releaseCompetitivePreview(
+    completed(
+      previewFixture({
+        id: "preview-competitive",
+        profile_id: "competitive",
+        catalog_version: "0.1"
+      })
+    )
+  );
+  await settle();
+
+  assert.equal(harness.elements.get("catalog-version").textContent, "0.1");
+  assert.equal(harness.elements.get("apply").disabled, false);
+  const forbidden = [
+    "begin_profile_run",
+    "begin_profile_switch",
+    "complete_profile_switch",
+    "apply_preview",
+    "apply_preview_action",
+    "apply_profile_action",
+    "preview_restore_all",
+    "restore_transaction",
+    "restore_all_managed_changes"
+  ];
+  forbidden.forEach((command) => {
+    assert.equal(
+      harness.calls.filter((call) => call.command === command).length,
+      0,
+      "unexpected command: " + command
+    );
+  });
+});
+
+test("apply fails closed when the preview belongs to another profile", async () => {
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: (args) =>
+      completed(
+        previewFixture({
+          id: "preview-cs2",
+          profile_id: "cs2",
+          catalog_version: args.profileId
+        })
+      ),
+    recovery_status: completed(recoveryStatus({ writesPermitted: true }))
+  });
+  const apply = harness.elements.get("apply");
+  const actionApply = actionApplyButton(harness, "diagtrack-privacy");
+  assert.ok(actionApply);
+  assert.equal(harness.elements.get("catalog-version").textContent, "competitive");
+  assert.equal(apply.disabled, true);
+  assert.equal(actionApply.disabled, true);
+
+  apply.click();
+  actionApply.click();
+  await settle();
+
+  const forbidden = [
+    "begin_profile_run",
+    "begin_profile_switch",
+    "complete_profile_switch",
+    "apply_preview",
+    "apply_preview_action",
+    "apply_profile_action",
+    "restore_transaction",
+    "restore_all_managed_changes"
+  ];
+  forbidden.forEach((command) => {
+    assert.equal(
+      harness.calls.filter((call) => call.command === command).length,
+      0,
+      "unexpected command: " + command
+    );
+  });
+});
+
+test("manual not executable failure names both game and profile in Spanish", async () => {
+  const harness = await manualHarness(() => ({
+    status: "failed",
+    path: "C:/Games/notes.txt",
+    failure: { kind: "not_executable" }
+  }));
+
+  harness.elements.get("manual-pick").click();
+  await settle();
+  harness.switchLanguage("es");
+
+  assert.equal(
+    harness.elements.get("manual-status").textContent,
+    "El archivo seleccionado no es un ejecutable .exe. No se creó ningún juego ni perfil."
+  );
+});
+
+test("manual selection without exact identity or curated profile states the reason and offers no preview", async () => {
+  const responses = [
+    {
+      status: "resolved",
+      entry: manualEntryFixture({
+        identity: { kind: "unrecognized", failure: "no_exact_rule" },
+        profile: { status: "none", reason: "unknown_identity" }
+      })
+    },
+    {
+      status: "resolved",
+      entry: manualEntryFixture({
+        identity: { kind: "unrecognized", failure: "ambiguous" },
+        profile: { status: "none", reason: "ambiguous_identity" }
+      })
+    },
+    {
+      status: "resolved",
+      entry: manualEntryFixture({
+        identity: { kind: "recognized", game: "lol" },
+        profile: { status: "none", reason: "no_curated_profile" }
+      })
+    }
+  ];
+  let index = 0;
+  const harness = await manualHarness(() => responses[index++]);
+  const pick = harness.elements.get("manual-pick");
+  const result = harness.elements.get("manual-result");
+  const hasText = (value) => findAll(result, (el) => el.textContent === value).length === 1;
+
+  pick.click();
+  await settle();
+  assert.ok(hasText("Unrecognized (no exact rule)"));
+  assert.ok(hasText("No profile: the game identity is unknown."));
+  assert.equal(findAll(result, (el) => el.tagName === "button").length, 0);
+
+  pick.click();
+  await settle();
+  assert.ok(hasText("Unrecognized (ambiguous)"));
+  assert.ok(hasText("No profile: the game identity is ambiguous."));
+  assert.equal(findAll(result, (el) => el.tagName === "button").length, 0);
+
+  pick.click();
+  await settle();
+  assert.ok(hasText("Recognized game: League of Legends"));
+  assert.ok(hasText("No profile: no curated profile is available for this game."));
+  assert.equal(findAll(result, (el) => el.tagName === "button").length, 0);
+
+  const active = findAll(
+    harness.elements.get("profile-selector"),
+    (el) => el.tagName === "button" && el.classList.contains("active")
+  );
+  assert.equal(active.length, 1);
+  assert.equal(active[0].textContent, "Competitive");
+  assert.equal(
+    harness.calls.filter(
+      (call) =>
+        call.command === "preview_profile" &&
+        ["valorant", "cs2", "lol", "story"].includes(call.args.profileId)
+    ).length,
+    0
+  );
+
+  harness.switchLanguage("es");
+  assert.ok(hasText("Juego reconocido: League of Legends"));
+  assert.ok(
+    hasText("Sin perfil: no hay un perfil curado disponible para este juego.")
+  );
+});
+
+test("manual inaccessible or malformed executable offers retry and return to launcher discovery", async () => {
+  const responses = [
+    {
+      status: "failed",
+      path: "C:/Games/locked/game.exe",
+      failure: { kind: "inaccessible", reason: "permission_denied" }
+    },
+    {
+      status: "failed",
+      path: "C:/Games/broken/game.exe",
+      failure: { kind: "malformed" }
+    }
+  ];
+  let index = 0;
+  const report = discoveryReportFixture([
+    { launcher: "steam", state: { state: "not_installed" } },
+    { launcher: "epic", state: { state: "not_installed" } },
+    { launcher: "gog", state: { state: "not_installed" } },
+    { launcher: "xbox", state: { state: "not_installed" } }
+  ]);
+  const harness = await manualHarness(() => responses[index++], {
+    scan_supported_launchers: report
+  });
+  const pick = harness.elements.get("manual-pick");
+  const status = harness.elements.get("manual-status");
+  const result = harness.elements.get("manual-result");
+  const hasText = (value) => findAll(result, (el) => el.textContent === value).length > 0;
+
+  pick.click();
+  await settle();
+  assert.equal(
+    status.textContent,
+    "The executable could not be read: permission denied. No game or profile was created."
+  );
+  assert.ok(hasText("C:/Games/locked/game.exe"));
+  assert.equal(findAll(result, (el) => /^Preview /.test(el.textContent || "")).length, 0);
+  const retry = findAll(
+    result,
+    (el) => el.tagName === "button" && el.textContent === "Try another executable"
+  )[0];
+  const back = findAll(
+    result,
+    (el) => el.tagName === "button" && el.textContent === "Return to launcher discovery"
+  )[0];
+  assert.ok(retry);
+  assert.ok(back);
+
+  retry.click();
+  await settle();
+  assert.equal(
+    status.textContent,
+    "The selected file is not a valid Windows executable. No game or profile was created."
+  );
+  assert.ok(hasText("C:/Games/broken/game.exe"));
+
+  harness.switchLanguage("es");
+  assert.equal(
+    status.textContent,
+    "El archivo seleccionado no es un ejecutable válido de Windows. No se creó ningún juego ni perfil."
+  );
+  assert.ok(
+    findAll(
+      result,
+      (el) => el.tagName === "button" && el.textContent === "Probar otro ejecutable"
+    ).length > 0
+  );
+  const backEs = findAll(
+    result,
+    (el) =>
+      el.tagName === "button" &&
+      el.textContent === "Volver al descubrimiento de lanzadores"
+  )[0];
+  assert.ok(backEs);
+  backEs.click();
+  await settle();
+
+  assert.equal(result.children.length, 0);
+  assert.equal(status.textContent, "Volviste al descubrimiento de lanzadores.");
+  assert.equal(harness.elements.get("library-scan").disabled, false);
+  harness.switchLanguage("en");
+  assert.equal(status.textContent, "Returned to launcher discovery.");
+
+  harness.elements.get("library-scan").click();
+  await settle();
+  assert.equal(
+    harness.calls.filter((call) => call.command === "scan_supported_launchers").length,
+    1
+  );
+  assert.equal(harness.elements.get("library-results").children.length, 4);
+
+  const allowed = new Set([
+    "catalog_overview",
+    "preview_profile",
+    "recovery_status",
+    "profile_status",
+    "list_custom_profiles",
+    "pick_game_executable",
+    "scan_supported_launchers"
+  ]);
+  const start = harness.calls.findIndex((call) => call.command === "pick_game_executable");
+  harness.calls.slice(start).forEach((call) => {
+    assert.ok(allowed.has(call.command), "unexpected command: " + call.command);
+  });
 });

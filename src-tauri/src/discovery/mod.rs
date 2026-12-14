@@ -1,5 +1,6 @@
 pub mod epic;
 pub mod gog;
+pub mod manual;
 pub mod steam;
 pub mod vdf;
 pub mod xbox;
