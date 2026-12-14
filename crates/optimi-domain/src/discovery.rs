@@ -105,6 +105,49 @@ pub fn resolve_identity(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ManualExecutableEvidence {
+    PortableExecutable { sha256: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManualIdentityRule {
+    pub sha256: &'static str,
+    pub game: GameId,
+}
+
+pub const MANUAL_IDENTITY_RULES: &[ManualIdentityRule] = &[];
+
+pub fn resolve_manual_identity(
+    evidence: &ManualExecutableEvidence,
+    rules: &[ManualIdentityRule],
+) -> GameIdentity {
+    let sha256 = match evidence {
+        ManualExecutableEvidence::PortableExecutable { sha256 } => sha256,
+    };
+    let mut matched: Option<GameId> = None;
+    for rule in rules {
+        if !rule.sha256.eq_ignore_ascii_case(sha256) {
+            continue;
+        }
+        match matched {
+            Some(existing) if existing != rule.game => {
+                return GameIdentity::Unrecognized {
+                    failure: IdentityFailure::Ambiguous,
+                };
+            }
+            _ => matched = Some(rule.game),
+        }
+    }
+    match matched {
+        Some(game) => GameIdentity::Recognized { game },
+        None => GameIdentity::Unrecognized {
+            failure: IdentityFailure::NoExactRule,
+        },
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocationKind {
@@ -272,6 +315,51 @@ pub struct GameDiscoveryEntry {
     pub location: ObservedLocation,
     pub origins: Vec<EntryOrigin>,
     pub profile: ProfileAvailability,
+}
+
+pub fn resolve_manual_entry(
+    path: PathBuf,
+    evidence: &ManualExecutableEvidence,
+    rules: &[ManualIdentityRule],
+    catalog: &Catalog,
+) -> GameDiscoveryEntry {
+    let identity = resolve_manual_identity(evidence, rules);
+    let profile = resolve_profile(identity, catalog);
+    GameDiscoveryEntry {
+        identity,
+        display_name: None,
+        location: ObservedLocation {
+            path,
+            kind: LocationKind::Executable,
+            availability: LocationAvailability::Reachable,
+        },
+        origins: vec![EntryOrigin::ManualExecutable],
+        profile,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ManualSelectionFailure {
+    Inaccessible { reason: UnavailableReason },
+    Malformed,
+    NotExecutable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ManualSelectionResult {
+    Cancelled,
+    PickerFailed {
+        code: u32,
+    },
+    Resolved {
+        entry: GameDiscoveryEntry,
+    },
+    Failed {
+        path: PathBuf,
+        failure: ManualSelectionFailure,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

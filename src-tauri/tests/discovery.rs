@@ -1,17 +1,21 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use optimi_domain::catalog::Catalog;
+use optimi_domain::catalog::{Catalog, Profile, ProfileKind};
 use optimi_domain::discovery::{
-    GameDiscoveryEntry, GameDiscoveryReport, GameId, GameIdentity, LauncherId, LauncherState,
-    LocationAvailability, LocationKind, NoProfileReason, ProfileAvailability, SourceIssue,
-    UnavailableReason,
+    EntryOrigin, GameDiscoveryEntry, GameDiscoveryReport, GameId, GameIdentity, LauncherId,
+    LauncherState, LocationAvailability, LocationKind, MANUAL_IDENTITY_RULES, ManualIdentityRule,
+    ManualSelectionFailure, ManualSelectionResult, NoProfileReason, ProfileAvailability,
+    SourceIssue, UnavailableReason,
 };
 use optimi_domain::id::ProfileId;
+use optimi_domain::model::{Evidence, MeasurementStatus};
 use optimi_domain::registry::RegistryHive;
+use optimi_ez::discovery::manual::{self, ManualEnvironment, PickedExecutable};
 use optimi_ez::discovery::steam;
 use optimi_ez::discovery::{DiscoveryEnvironment, RegistryAccess, WindowsEnvironment, scan};
 
@@ -200,6 +204,102 @@ impl DiscoveryEnvironment for FakeEnvironment {
 
 fn registry_key(hive: RegistryHive, key: &str) -> (String, String) {
     (format!("{hive:?}"), key.to_owned())
+}
+
+const MANUAL_FIXTURE_SHA256: &str =
+    "8436bc1e57e755eec268e5ccf28aaf6c21dc8a93adb7f8133451b2995033bd2b";
+
+struct FakeManualEnvironment {
+    selection: PickedExecutable,
+    files: HashMap<PathBuf, Vec<u8>>,
+    read_failures: HashMap<PathBuf, ErrorKind>,
+    read_failure_codes: HashMap<PathBuf, i32>,
+    picks: Cell<usize>,
+    reads: RefCell<Vec<PathBuf>>,
+}
+
+impl FakeManualEnvironment {
+    fn new(selection: PickedExecutable) -> Self {
+        Self {
+            selection,
+            files: HashMap::new(),
+            read_failures: HashMap::new(),
+            read_failure_codes: HashMap::new(),
+            picks: Cell::new(0),
+            reads: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn selected(path: &str) -> Self {
+        Self::new(PickedExecutable::Selected(PathBuf::from(path)))
+    }
+
+    fn fixture(mut self, path: &str, fixture_path: &str) -> Self {
+        self.files
+            .insert(PathBuf::from(path), fixture(fixture_path));
+        self
+    }
+
+    fn file(mut self, path: &str, bytes: Vec<u8>) -> Self {
+        self.files.insert(PathBuf::from(path), bytes);
+        self
+    }
+
+    fn read_failure(mut self, path: &str, kind: ErrorKind) -> Self {
+        self.read_failures.insert(PathBuf::from(path), kind);
+        self
+    }
+
+    fn read_failure_code(mut self, path: &str, code: i32) -> Self {
+        self.read_failure_codes.insert(PathBuf::from(path), code);
+        self
+    }
+}
+
+impl ManualEnvironment for FakeManualEnvironment {
+    fn pick_executable(&self) -> PickedExecutable {
+        self.picks.set(self.picks.get() + 1);
+        self.selection.clone()
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.reads.borrow_mut().push(path.to_path_buf());
+        if let Some(code) = self.read_failure_codes.get(path) {
+            return Err(io::Error::from_raw_os_error(*code));
+        }
+        if let Some(kind) = self.read_failures.get(path) {
+            return Err(io::Error::new(*kind, "injected read failure"));
+        }
+        self.files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing file"))
+    }
+}
+
+fn catalog_without_game_profiles() -> Catalog {
+    let base = Profile {
+        id: profile_id("competitive"),
+        version: "1".to_owned(),
+        kind: ProfileKind::Base,
+        action_ids: Vec::new(),
+        base_profile_id: None,
+        evidence: Evidence {
+            source: "Test source".to_owned(),
+            url: "https://example.test/evidence".to_owned(),
+            date: "2026-12-10".to_owned(),
+            measurement: MeasurementStatus::NotMeasured,
+            claim: "Test claim".to_owned(),
+        },
+    };
+    Catalog::new("test", Vec::new(), vec![base])
+}
+
+fn exact_manual_rule() -> [ManualIdentityRule; 1] {
+    [ManualIdentityRule {
+        sha256: MANUAL_FIXTURE_SHA256,
+        game: GameId::Cs2,
+    }]
 }
 
 fn scan_with(environment: &FakeEnvironment) -> GameDiscoveryReport {
@@ -1131,4 +1231,463 @@ fn scanning_with_the_real_filesystem_keeps_every_source_byte_unchanged() {
         fs::read(&library_path).expect("the library file is readable"),
         library_folders.as_bytes()
     );
+}
+
+#[test]
+fn manual_picker_error_is_reported_without_reading_anything() {
+    let environment = FakeManualEnvironment::new(PickedExecutable::PickerFailed { code: 1 })
+        .fixture(
+            r"C:\Games\Counter-Strike 2\cs2.exe",
+            "manual/valid-game.exe",
+        );
+
+    let result = manual::pick(&environment, &Catalog::embedded(), &exact_manual_rule());
+
+    assert_eq!(result, ManualSelectionResult::PickerFailed { code: 1 });
+    assert_eq!(environment.picks.get(), 1);
+    assert!(environment.reads.borrow().is_empty());
+}
+
+#[test]
+fn manual_picker_cancellation_creates_no_entry_and_reads_nothing() {
+    let environment = FakeManualEnvironment::new(PickedExecutable::Cancelled).fixture(
+        r"C:\Games\Counter-Strike 2\cs2.exe",
+        "manual/valid-game.exe",
+    );
+
+    let result = manual::pick(&environment, &Catalog::embedded(), &exact_manual_rule());
+
+    assert_eq!(result, ManualSelectionResult::Cancelled);
+    assert_eq!(environment.picks.get(), 1);
+    assert!(environment.reads.borrow().is_empty());
+}
+
+#[test]
+fn manual_selection_exact_evidence_resolves_the_same_profile_as_launcher_discovery() {
+    let path = r"C:\Games\Unrelated folder\mystery.exe";
+    let environment = FakeManualEnvironment::selected(path).fixture(path, "manual/valid-game.exe");
+
+    let result = manual::pick(&environment, &Catalog::embedded(), &exact_manual_rule());
+
+    let ManualSelectionResult::Resolved { entry } = result else {
+        panic!("the exact evidence rule resolves the selection");
+    };
+    assert_eq!(
+        entry.identity,
+        GameIdentity::Recognized { game: GameId::Cs2 }
+    );
+    assert_eq!(
+        entry.profile,
+        ProfileAvailability::Available {
+            profile_id: profile_id("cs2")
+        }
+    );
+    assert_eq!(entry.display_name, None);
+    assert_eq!(entry.location.path, PathBuf::from(path));
+    assert_eq!(entry.location.kind, LocationKind::Executable);
+    assert_eq!(entry.location.availability, LocationAvailability::Reachable);
+    assert_eq!(entry.origins, vec![EntryOrigin::ManualExecutable]);
+    assert_eq!(environment.picks.get(), 1);
+    assert_eq!(environment.reads.borrow().as_slice(), [PathBuf::from(path)]);
+}
+
+#[test]
+fn manual_selection_without_an_exact_rule_stays_unrecognized_for_a_game_like_path() {
+    let path = r"C:\Riot Games\VALORANT\live\VALORANT.exe";
+    let environment = FakeManualEnvironment::selected(path).fixture(path, "manual/valid-game.exe");
+
+    let result = manual::pick(&environment, &Catalog::embedded(), MANUAL_IDENTITY_RULES);
+
+    let ManualSelectionResult::Resolved { entry } = result else {
+        panic!("the readable executable stays an entry");
+    };
+    assert_eq!(
+        entry.identity,
+        GameIdentity::Unrecognized {
+            failure: optimi_domain::discovery::IdentityFailure::NoExactRule
+        }
+    );
+    assert_eq!(
+        entry.profile,
+        ProfileAvailability::None {
+            reason: NoProfileReason::UnknownIdentity
+        }
+    );
+    assert_eq!(entry.location.path, PathBuf::from(path));
+    assert_eq!(entry.origins, vec![EntryOrigin::ManualExecutable]);
+}
+
+#[test]
+fn manual_selection_with_conflicting_evidence_is_ambiguous_and_offers_no_profile() {
+    let path = r"C:\Games\Conflicting\game.exe";
+    let environment = FakeManualEnvironment::selected(path).fixture(path, "manual/valid-game.exe");
+    let rules = [
+        ManualIdentityRule {
+            sha256: MANUAL_FIXTURE_SHA256,
+            game: GameId::Cs2,
+        },
+        ManualIdentityRule {
+            sha256: MANUAL_FIXTURE_SHA256,
+            game: GameId::Lol,
+        },
+    ];
+
+    let result = manual::pick(&environment, &Catalog::embedded(), &rules);
+
+    let ManualSelectionResult::Resolved { entry } = result else {
+        panic!("the readable executable stays an entry");
+    };
+    assert_eq!(
+        entry.identity,
+        GameIdentity::Unrecognized {
+            failure: optimi_domain::discovery::IdentityFailure::Ambiguous
+        }
+    );
+    assert_eq!(
+        entry.profile,
+        ProfileAvailability::None {
+            reason: NoProfileReason::AmbiguousIdentity
+        }
+    );
+}
+
+#[test]
+fn manual_selection_with_a_recognized_game_but_no_curated_profile_reports_that_reason() {
+    let path = r"C:\Games\CS2\game.exe";
+    let environment = FakeManualEnvironment::selected(path).fixture(path, "manual/valid-game.exe");
+
+    let result = manual::pick(
+        &environment,
+        &catalog_without_game_profiles(),
+        &exact_manual_rule(),
+    );
+
+    let ManualSelectionResult::Resolved { entry } = result else {
+        panic!("the exact evidence rule recognizes the game");
+    };
+    assert_eq!(
+        entry.identity,
+        GameIdentity::Recognized { game: GameId::Cs2 }
+    );
+    assert_eq!(
+        entry.profile,
+        ProfileAvailability::None {
+            reason: NoProfileReason::NoCuratedProfile
+        }
+    );
+}
+
+#[test]
+fn an_inaccessible_executable_is_reported_without_a_game_entry() {
+    let path = r"C:\Games\locked\game.exe";
+    let permission_denied = FakeManualEnvironment::selected(path)
+        .fixture(path, "manual/inaccessible.exe")
+        .read_failure(path, ErrorKind::PermissionDenied);
+    assert_eq!(
+        manual::pick(
+            &permission_denied,
+            &Catalog::embedded(),
+            &exact_manual_rule()
+        ),
+        ManualSelectionResult::Failed {
+            path: PathBuf::from(path),
+            failure: ManualSelectionFailure::Inaccessible {
+                reason: UnavailableReason::PermissionDenied
+            }
+        }
+    );
+    assert_eq!(permission_denied.picks.get(), 1);
+    assert_eq!(
+        permission_denied.reads.borrow().as_slice(),
+        [PathBuf::from(path)]
+    );
+
+    let locked = FakeManualEnvironment::selected(path)
+        .fixture(path, "manual/inaccessible.exe")
+        .read_failure_code(path, 32);
+    assert_eq!(
+        manual::pick(&locked, &Catalog::embedded(), &exact_manual_rule()),
+        ManualSelectionResult::Failed {
+            path: PathBuf::from(path),
+            failure: ManualSelectionFailure::Inaccessible {
+                reason: UnavailableReason::LockedSource
+            }
+        }
+    );
+
+    let missing = FakeManualEnvironment::selected(path);
+    assert_eq!(
+        manual::pick(&missing, &Catalog::embedded(), &exact_manual_rule()),
+        ManualSelectionResult::Failed {
+            path: PathBuf::from(path),
+            failure: ManualSelectionFailure::Inaccessible {
+                reason: UnavailableReason::MissingSource
+            }
+        }
+    );
+}
+
+fn truncated_pe_skeleton() -> Vec<u8> {
+    let mut bytes = vec![0u8; 90];
+    bytes[..2].copy_from_slice(b"MZ");
+    bytes[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+    bytes[0x44..0x46].copy_from_slice(&0x014cu16.to_le_bytes());
+    bytes[0x46..0x48].copy_from_slice(&1u16.to_le_bytes());
+    bytes[0x54..0x56].copy_from_slice(&2u16.to_le_bytes());
+    bytes[0x58..0x5a].copy_from_slice(&0x010bu16.to_le_bytes());
+    bytes
+}
+
+const TEST_PE_SIGNATURE_OFFSET: usize = 0x40;
+const TEST_PE_COFF_OFFSET: usize = TEST_PE_SIGNATURE_OFFSET + 4;
+const TEST_PE_OPTIONAL_OFFSET: usize = TEST_PE_COFF_OFFSET + 20;
+
+fn write_u16_le(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u32_le(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn synthetic_pe(
+    magic: u16,
+    optional_size: u16,
+    number_of_sections: u16,
+    rva_count: u32,
+    file_len: usize,
+) -> Vec<u8> {
+    let mut bytes = vec![0u8; file_len];
+    bytes[..2].copy_from_slice(b"MZ");
+    write_u32_le(&mut bytes, 0x3c, TEST_PE_SIGNATURE_OFFSET as u32);
+    bytes[TEST_PE_SIGNATURE_OFFSET..TEST_PE_SIGNATURE_OFFSET + 4].copy_from_slice(b"PE\0\0");
+    write_u16_le(&mut bytes, TEST_PE_COFF_OFFSET + 2, number_of_sections);
+    write_u16_le(&mut bytes, TEST_PE_COFF_OFFSET + 16, optional_size);
+    write_u16_le(&mut bytes, TEST_PE_OPTIONAL_OFFSET, magic);
+    let rva_count_offset = if magic == 0x010b {
+        TEST_PE_OPTIONAL_OFFSET + 92
+    } else {
+        TEST_PE_OPTIONAL_OFFSET + 108
+    };
+    write_u32_le(&mut bytes, rva_count_offset, rva_count);
+    bytes
+}
+
+fn resolve_synthetic_pe(path: &str, bytes: Vec<u8>) -> ManualSelectionResult {
+    let environment = FakeManualEnvironment::selected(path).file(path, bytes);
+    manual::resolve_selected(
+        &environment,
+        Path::new(path),
+        &Catalog::embedded(),
+        &exact_manual_rule(),
+    )
+}
+
+fn assert_synthetic_pe_is_malformed(path: &str, bytes: Vec<u8>) {
+    assert_eq!(
+        resolve_synthetic_pe(path, bytes),
+        ManualSelectionResult::Failed {
+            path: PathBuf::from(path),
+            failure: ManualSelectionFailure::Malformed
+        }
+    );
+}
+
+#[test]
+fn a_truncated_pe_header_is_reported_without_a_game_entry() {
+    let path = r"C:\Games\truncated\game.exe";
+    let environment = FakeManualEnvironment::selected(path).file(path, truncated_pe_skeleton());
+
+    let result = manual::pick(&environment, &Catalog::embedded(), &exact_manual_rule());
+
+    assert_eq!(
+        result,
+        ManualSelectionResult::Failed {
+            path: PathBuf::from(path),
+            failure: ManualSelectionFailure::Malformed
+        }
+    );
+    assert_eq!(environment.picks.get(), 1);
+    assert_eq!(environment.reads.borrow().as_slice(), [PathBuf::from(path)]);
+}
+
+#[test]
+fn a_pe_section_table_beyond_the_file_is_reported_as_malformed() {
+    let path = r"C:\Games\broken\game.exe";
+    let mut bytes = fixture("manual/valid-game.exe");
+    bytes[0x46..0x48].copy_from_slice(&2u16.to_le_bytes());
+    let environment = FakeManualEnvironment::selected(path).file(path, bytes);
+
+    let result = manual::pick(&environment, &Catalog::embedded(), &exact_manual_rule());
+
+    assert_eq!(
+        result,
+        ManualSelectionResult::Failed {
+            path: PathBuf::from(path),
+            failure: ManualSelectionFailure::Malformed
+        }
+    );
+}
+
+#[test]
+fn a_pe32_image_with_more_data_directories_than_its_optional_header_holds_is_malformed() {
+    let path = r"C:\Games\broken\pe32-directories.exe";
+    let bytes = synthetic_pe(0x010b, 224, 0, 17, TEST_PE_OPTIONAL_OFFSET + 224);
+
+    assert_synthetic_pe_is_malformed(path, bytes);
+}
+
+#[test]
+fn a_pe32_plus_image_with_more_data_directories_than_its_optional_header_holds_is_malformed() {
+    let path = r"C:\Games\broken\pe32-plus-directories.exe";
+    let bytes = synthetic_pe(0x020b, 240, 0, 17, TEST_PE_OPTIONAL_OFFSET + 240);
+
+    assert_synthetic_pe_is_malformed(path, bytes);
+}
+
+#[test]
+fn a_pe_with_more_than_sixteen_data_directories_is_malformed() {
+    let path = r"C:\Games\broken\directory-limit.exe";
+    let bytes = synthetic_pe(0x010b, 232, 0, 17, TEST_PE_OPTIONAL_OFFSET + 232);
+
+    assert_synthetic_pe_is_malformed(path, bytes);
+}
+
+#[test]
+fn a_pe_section_whose_raw_data_extends_past_the_file_is_malformed() {
+    let path = r"C:\Games\broken\raw-section.exe";
+    let optional_size = 224;
+    let mut bytes = synthetic_pe(0x010b, optional_size, 1, 16, 0x200);
+    let section_offset = TEST_PE_OPTIONAL_OFFSET + optional_size as usize;
+    write_u32_le(&mut bytes, section_offset + 16, 512);
+    write_u32_le(&mut bytes, section_offset + 20, 0x200);
+
+    assert_synthetic_pe_is_malformed(path, bytes);
+}
+
+#[test]
+fn a_pe_with_more_than_ninety_six_sections_is_malformed() {
+    let path = r"C:\Games\broken\sections-limit.exe";
+    let file_len = TEST_PE_OPTIONAL_OFFSET + 96 + 97 * 40;
+    let bytes = synthetic_pe(0x010b, 96, 97, 0, file_len);
+
+    assert_synthetic_pe_is_malformed(path, bytes);
+}
+
+#[test]
+fn a_pe_within_the_loader_limits_is_accepted() {
+    let path = r"C:\Games\valid\boundary.exe";
+    let file_len = TEST_PE_OPTIONAL_OFFSET + 96 + 96 * 40;
+    let mut bytes = synthetic_pe(0x010b, 96, 96, 0, file_len);
+    let section_offset = TEST_PE_OPTIONAL_OFFSET + 96;
+    write_u32_le(&mut bytes, section_offset + 16, 16);
+    write_u32_le(&mut bytes, section_offset + 20, 0xa0);
+
+    assert!(matches!(
+        resolve_synthetic_pe(path, bytes),
+        ManualSelectionResult::Resolved { .. }
+    ));
+
+    let pe32_plus = synthetic_pe(0x020b, 240, 0, 16, TEST_PE_OPTIONAL_OFFSET + 240);
+    assert!(matches!(
+        resolve_synthetic_pe(r"C:\Games\valid\directories.exe", pe32_plus),
+        ManualSelectionResult::Resolved { .. }
+    ));
+}
+
+#[test]
+fn a_malformed_executable_is_reported_without_a_game_entry() {
+    let path = r"C:\Games\broken\game.exe";
+    let environment = FakeManualEnvironment::selected(path).fixture(path, "manual/malformed.exe");
+
+    let result = manual::pick(&environment, &Catalog::embedded(), &exact_manual_rule());
+
+    assert_eq!(
+        result,
+        ManualSelectionResult::Failed {
+            path: PathBuf::from(path),
+            failure: ManualSelectionFailure::Malformed
+        }
+    );
+    assert_eq!(environment.picks.get(), 1);
+    assert_eq!(environment.reads.borrow().as_slice(), [PathBuf::from(path)]);
+}
+
+#[test]
+fn a_selection_without_the_exe_extension_is_rejected_before_reading() {
+    let path = r"C:\Games\notes.txt";
+    let environment = FakeManualEnvironment::selected(path).fixture(path, "manual/valid-game.exe");
+
+    let result = manual::pick(&environment, &Catalog::embedded(), &exact_manual_rule());
+
+    assert_eq!(
+        result,
+        ManualSelectionResult::Failed {
+            path: PathBuf::from(path),
+            failure: ManualSelectionFailure::NotExecutable
+        }
+    );
+    assert_eq!(environment.picks.get(), 1);
+    assert!(environment.reads.borrow().is_empty());
+}
+
+#[test]
+fn manual_selection_with_the_real_filesystem_keeps_fixture_bytes_unchanged() {
+    let scratch = Scratch::new("manual");
+    let exe = scratch.path().join("game.exe");
+    let bytes = fixture("manual/valid-game.exe");
+    fs::write(&exe, &bytes).expect("the executable fixture is written");
+    let before = snapshot(scratch.path());
+
+    let result = manual::resolve_selected(
+        &WindowsEnvironment,
+        &exe,
+        &Catalog::embedded(),
+        &exact_manual_rule(),
+    );
+
+    assert!(matches!(result, ManualSelectionResult::Resolved { .. }));
+    assert_eq!(snapshot(scratch.path()), before);
+    assert_eq!(fs::read(&exe).expect("the executable is readable"), bytes);
+}
+
+#[test]
+fn manual_selection_module_has_no_launch_elevation_worker_or_write_calls() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest.join("src").join("discovery").join("manual.rs"))
+        .expect("the manual discovery module is readable");
+    let forbidden = [
+        "std::process",
+        "Command::new",
+        "ShellExecute",
+        "runas",
+        "WorkerClient",
+        "Session",
+        "ProfileRun",
+        "fs::write",
+        "File::create",
+        "OpenOptions",
+        "create_dir",
+        "remove_file",
+        "remove_dir",
+        "rename(",
+        "set_permissions",
+        "RegSetValue",
+    ];
+    for token in forbidden {
+        assert!(
+            !source.contains(token),
+            "manual discovery module contains forbidden token {token}"
+        );
+    }
+
+    let library = fs::read_to_string(manifest.join("src").join("lib.rs"))
+        .expect("the library entry point is readable");
+    assert!(
+        library.contains(
+            "fn pick_game_executable() -> optimi_domain::discovery::ManualSelectionResult"
+        )
+    );
+    assert!(library.contains("pick_game_executable,"));
 }
