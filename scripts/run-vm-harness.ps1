@@ -980,10 +980,6 @@ try {
         }
         $script:Record.build.artifact = $uiArtifactPath
         $script:Record.build.worker_artifact = $workerArtifactPath
-        $script:Record.ui.artifacts = [ordered]@{
-            ui = Get-ArtifactIdentity -Path $uiArtifactPath
-            worker = Get-ArtifactIdentity -Path $workerArtifactPath
-        }
         Write-RunRecord
 
         $manifestArguments = @('test', '--locked', '--release', '-p', 'optimi-ez', '--test', 'ui_manifest', '--', '--nocapture')
@@ -994,6 +990,11 @@ try {
         $manifestProcess = Invoke-CargoWithEnvironment -Executable $cargoCommand.Source -Arguments $manifestArguments -WorkingDirectory $repoRoot -CargoHome $cargoHome -CargoTarget $cargoTarget -TempDir $tempDirectory -StdoutPath $manifestStdoutPath -StderrPath $manifestStderrPath
         $manifestStdout = [System.IO.File]::ReadAllText($manifestStdoutPath, [System.Text.Encoding]::UTF8)
         $manifestStderr = [System.IO.File]::ReadAllText($manifestStderrPath, [System.Text.Encoding]::UTF8)
+        $uiArtifacts = [ordered]@{
+            ui = Get-ArtifactIdentity -Path $uiArtifactPath
+            worker = Get-ArtifactIdentity -Path $workerArtifactPath
+        }
+        $script:Record.ui.artifacts = $uiArtifacts
         $script:Record.ui.manifest_verification = [ordered]@{
             command = [ordered]@{
                 executable = $cargoCommand.Source
@@ -1001,7 +1002,7 @@ try {
                 working_directory = $repoRoot
                 environment = [ordered]@{ RUSTFLAGS = '-C target-feature=+crt-static'; CARGO_HOME = $cargoHome; CARGO_TARGET_DIR = $cargoTarget }
             }
-            artifact = $uiArtifactPath
+            artifact = $uiArtifacts.ui
             exit_code = $manifestProcess.ExitCode
             stdout = $manifestStdout
             stderr = $manifestStderr
@@ -1041,18 +1042,21 @@ try {
         foreach ($path in @($normalStdoutHostPath, $normalStderrHostPath, $normalResultHostPath)) {
             Assert-RunPath -Path $path
         }
+        $normalScriptArguments = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guestScriptPath,
+            '-Mode', 'normal', '-WorkDirectory', $guestWorkDirectory, '-Executable', $guestExePath
+        )
         $normalGuestArguments = @(
             'guestcontrol', $script:VmName, 'run',
             '--exe=C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
         ) + $authArguments + @(
-            '--wait-stdout', '--wait-stderr', '--timeout=300000', '--',
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guestScriptPath,
-            '-Mode', 'normal', '-WorkDirectory', $guestWorkDirectory, '-Executable', $guestExePath
-        )
+            '--wait-stdout', '--wait-stderr', '--timeout=300000', '--'
+        ) + $normalScriptArguments
         $script:Record.commands.ui_normal_run = @('VBoxManage', '--nologo') + $normalGuestArguments
+        $script:Record.test.arguments = $normalScriptArguments
         $script:Record.test.command = [ordered]@{
             executable = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
-            arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guestScriptPath, '-Mode', 'normal', '-WorkDirectory', $guestWorkDirectory, '-Executable', $guestExePath)
+            arguments = $normalScriptArguments
             guest_work_directory = $guestWorkDirectory
         }
         $normalRun = Start-VBoxBackground -Arguments $normalGuestArguments -StdoutPath $normalStdoutHostPath -StderrPath $normalStderrHostPath
