@@ -85,7 +85,7 @@ function Show-Usage {
         'Options:'
         '  -h, --help                     Show this help.'
         '  -Snapshot, --snapshot <name>   Snapshot to restore. Default: after-ac6.'
-        '  -Test, --test <name>            windows_read or windows_write. Default: windows_read.'
+        '  -Test, --test <name>            windows_read, windows_write or windows_ui. Default: windows_read.'
         '  -GuestUser, --guest-user <name> Guest account; auto-detected when omitted.'
         '  -DryRun, --dry-run              Print the plan without touching the VM or files.'
         '  -Force, --force                 Restore and start from the requested snapshot if the current snapshot differs.'
@@ -95,6 +95,7 @@ function Show-Usage {
         'The harness restores and verifies the selected snapshot before and after each run.'
         'windows_write is destructive only with -AllowWrite and host OPTIMI_VM_WRITE_TEST=1; otherwise the guest variable is absent and the test refuses before writes.'
         'windows_write also requires a high-integrity guest process.'
+        'windows_ui builds the release UI and worker, runs the ui_manifest test, and verifies normal launch, read-only preview, cancelled UAC, and elevated-parent refusal without writing system state.'
         'Guest test files use C:\vmtest\<run-id> to avoid spaces in %TEMP%.'
         'All host-generated files, Cargo caches, and build outputs are kept under C:/Users/david/VMs/runs.'
     ) | ForEach-Object { [Console]::Out.WriteLine($_) }
@@ -113,8 +114,8 @@ if ($parseErrors.Count -gt 0) {
     exit 2
 }
 
-if (@('windows_read', 'windows_write') -notcontains $parameters.Test) {
-    [Console]::Error.WriteLine('Test must be windows_read or windows_write.')
+if (@('windows_read', 'windows_write', 'windows_ui') -notcontains $parameters.Test) {
+    [Console]::Error.WriteLine('Test must be windows_read, windows_write, or windows_ui.')
     exit 2
 }
 
@@ -138,7 +139,7 @@ function Get-GuestWriteGateValue {
 
 $hostWriteGateValue = [System.Environment]::GetEnvironmentVariable('OPTIMI_VM_WRITE_TEST', 'Process')
 $script:WriteGateValue = Get-GuestWriteGateValue -Test $parameters.Test -AllowWrite $parameters.AllowWrite -HostValue $hostWriteGateValue
-$script:RunMode = if ($parameters.Test -eq 'windows_read') { 'read_only' } elseif ($null -ne $script:WriteGateValue) { 'destructive' } else { 'non_destructive' }
+$script:RunMode = if ($parameters.Test -eq 'windows_read') { 'read_only' } elseif ($parameters.Test -eq 'windows_ui') { 'non_destructive' } elseif ($null -ne $script:WriteGateValue) { 'destructive' } else { 'non_destructive' }
 
 $script:VmName = 'optimi-test'
 $script:VBoxManage = 'C:\Program Files\Oracle\VirtualBox\VBoxManage.exe'
@@ -164,7 +165,12 @@ if ($parameters.DryRun) {
     [Console]::Out.WriteLine('Guest test directory: C:\vmtest\<run-id>')
     [Console]::Out.WriteLine("Force: $($parameters.Force)")
     [Console]::Out.WriteLine('Clean boot after snapshot restore: start, poweroff, wait for poweroff, fresh start')
-    [Console]::Out.WriteLine('Build: cargo test --locked -p optimi-windows --test ' + $parameters.Test + ' --no-run --message-format=json')
+    if ($parameters.Test -eq 'windows_ui') {
+        [Console]::Out.WriteLine('Build: cargo build --locked --release -p optimi-ez -p optimi-worker --message-format=json')
+        [Console]::Out.WriteLine('Manifest check: cargo test --locked --release -p optimi-ez --test ui_manifest -- --nocapture')
+    } else {
+        [Console]::Out.WriteLine('Build: cargo test --locked -p optimi-windows --test ' + $parameters.Test + ' --no-run --message-format=json')
+    }
     [Console]::Out.WriteLine('RUSTFLAGS: -C target-feature=+crt-static')
     [Console]::Out.WriteLine("Guest password file: $script:GuestPasswordFile (not read)")
     [Console]::Out.WriteLine("Run directory: $script:RunsRoot")
@@ -587,6 +593,135 @@ function Invoke-GuestFileTransfer {
     $result.Output
 }
 
+function Get-GuestAuthArguments {
+    $auth = @("--username=$script:GuestUserName", "--passwordfile=$script:GuestPasswordFile")
+    if ($script:GuestDomain) {
+        $auth += "--domain=$script:GuestDomain"
+    }
+    $auth
+}
+
+function ConvertTo-ProcessArgument {
+    param([string]$Value)
+    if ($Value -match '[\s"]') {
+        return '"' + ($Value -replace '"', '\"') + '"'
+    }
+    $Value
+}
+
+function Start-VBoxBackground {
+    param([string[]]$Arguments, [string]$StdoutPath, [string]$StderrPath)
+    $allArguments = @('--nologo') + $Arguments
+    $argumentLine = [string]::Join(' ', @($allArguments | ForEach-Object { ConvertTo-ProcessArgument $_ }))
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $script:VBoxManage
+    $startInfo.Arguments = $argumentLine
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    $null = $process.Start()
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    [pscustomobject]@{
+        Process = $process
+        Arguments = $allArguments
+        StdoutTask = $stdoutTask
+        StderrTask = $stderrTask
+        StdoutPath = $StdoutPath
+        StderrPath = $StderrPath
+    }
+}
+
+function Complete-VBoxBackground {
+    param($Run, [int]$TimeoutMilliseconds)
+    if (-not $Run.Process.WaitForExit($TimeoutMilliseconds)) {
+        try { $Run.Process.Kill() } catch { }
+        throw 'Background VBoxManage command timed out.'
+    }
+    $Run.Process.WaitForExit()
+    $stdout = $Run.StdoutTask.Result
+    $stderr = $Run.StderrTask.Result
+    [System.IO.File]::WriteAllText($Run.StdoutPath, $stdout, $script:Utf8NoBom)
+    [System.IO.File]::WriteAllText($Run.StderrPath, $stderr, $script:Utf8NoBom)
+    $Run.Process.ExitCode
+}
+
+function Invoke-CargoWithEnvironment {
+    param(
+        [string]$Executable,
+        [string[]]$Arguments,
+        [string]$WorkingDirectory,
+        [string]$CargoHome,
+        [string]$CargoTarget,
+        [string]$TempDir,
+        [string]$StdoutPath,
+        [string]$StderrPath
+    )
+    $environmentNames = @('CARGO_HOME', 'CARGO_TARGET_DIR', 'RUSTFLAGS', 'TEMP', 'TMP', 'TMPDIR')
+    $previousEnvironment = @{}
+    foreach ($name in $environmentNames) {
+        $previousEnvironment[$name] = [System.Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+    try {
+        [System.Environment]::SetEnvironmentVariable('CARGO_HOME', $CargoHome, 'Process')
+        [System.Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $CargoTarget, 'Process')
+        [System.Environment]::SetEnvironmentVariable('RUSTFLAGS', '-C target-feature=+crt-static', 'Process')
+        [System.Environment]::SetEnvironmentVariable('TEMP', $TempDir, 'Process')
+        [System.Environment]::SetEnvironmentVariable('TMP', $TempDir, 'Process')
+        [System.Environment]::SetEnvironmentVariable('TMPDIR', $TempDir, 'Process')
+        $argumentLine = [string]::Join(' ', @($Arguments | ForEach-Object { ConvertTo-ProcessArgument $_ }))
+        $process = Start-Process -FilePath $Executable -ArgumentList $argumentLine -WorkingDirectory $WorkingDirectory -NoNewWindow -Wait -PassThru -RedirectStandardOutput $StdoutPath -RedirectStandardError $StderrPath
+        return $process
+    } finally {
+        foreach ($name in $environmentNames) {
+            [System.Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process')
+        }
+    }
+}
+
+function Get-TextFileOrEmpty {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    }
+    return ''
+}
+
+function Get-ArtifactIdentity {
+    param([string]$Path)
+    $item = Get-Item -LiteralPath $Path
+    $version = $item.VersionInfo
+    [ordered]@{
+        path = $Path
+        sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        length = $item.Length
+        file_version = $version.FileVersion
+        product_version = $version.ProductVersion
+        product_name = $version.ProductName
+        file_description = $version.FileDescription
+    }
+}
+
+function Wait-ForGuestPath {
+    param([string]$GuestPath, [int]$TimeoutSeconds, $ProcessToWatch)
+    $deadline = [System.DateTimeOffset]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([System.DateTimeOffset]::UtcNow -lt $deadline) {
+        if ($null -ne $ProcessToWatch -and $ProcessToWatch.HasExited) {
+            return $false
+        }
+        $statArguments = @('guestcontrol', $script:VmName, 'stat') + (Get-GuestAuthArguments) + @($GuestPath)
+        $statResult = Invoke-VBox -Arguments $statArguments
+        if ($statResult.ExitCode -eq 0) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 1000
+    }
+    return $false
+}
+
 $startedAt = [System.DateTimeOffset]::UtcNow
 $runId = $startedAt.ToString('yyyyMMddTHHmmssfffZ', [System.Globalization.CultureInfo]::InvariantCulture) + '_' + $parameters.Test + '_' + [guid]::NewGuid().ToString('N')
 $runDirectory = Join-Path $script:RunsRoot $runId
@@ -639,8 +774,20 @@ $script:Record = [ordered]@{
         rustflags = '-C target-feature=+crt-static'
         exit_code = $null
         artifact = $null
+        worker_artifact = $null
         stdout = $null
         stderr = $null
+    }
+    ui = [ordered]@{
+        artifacts = $null
+        manifest_verification = $null
+        normal_launch = $null
+        elevated_parent = $null
+        uac_prompt_screenshot = $null
+        uac_elevated_screenshot = $null
+        elevated_trigger_exit_code = $null
+        uac_cancel_key = $null
+        uac_approve_key = $null
     }
     test = [ordered]@{
         name = $parameters.Test
@@ -661,10 +808,21 @@ $script:Record = [ordered]@{
         poweroff_before = $null
         copyto_binary = $null
         copyto_wrapper = $null
+        copyto_ui_executable = $null
+        copyto_ui_worker = $null
+        copyto_guest_script = $null
         test = $null
+        ui_normal_run = $null
+        ui_elevated_trigger = $null
+        uac_prompt_screenshot = $null
+        uac_cancel_key = $null
+        uac_elevated_screenshot = $null
+        uac_approve_key = $null
         copyfrom_stdout = $null
         copyfrom_stderr = $null
         copyfrom_exit_code = $null
+        copyfrom_normal_result = $null
+        copyfrom_elevated_result = $null
         poweroff_after = $null
         restore_after = $null
     }
@@ -764,6 +922,282 @@ try {
     }
     Write-RunRecord
 
+    if ($parameters.Test -eq 'windows_ui') {
+        $uiBuildArguments = @('build', '--locked', '--release', '-p', 'optimi-ez', '-p', 'optimi-worker', '--message-format=json')
+        $uiBuildStdoutPath = Join-Path $runDirectory 'ui-build.stdout'
+        $uiBuildStderrPath = Join-Path $runDirectory 'ui-build.stderr'
+        Assert-RunPath -Path $uiBuildStdoutPath
+        Assert-RunPath -Path $uiBuildStderrPath
+        $script:Record.build.command = [ordered]@{
+            executable = $cargoCommand.Source
+            arguments = $uiBuildArguments
+            working_directory = $repoRoot
+            environment = [ordered]@{ RUSTFLAGS = '-C target-feature=+crt-static'; CARGO_HOME = $cargoHome; CARGO_TARGET_DIR = $cargoTarget }
+        }
+        $uiBuildProcess = Invoke-CargoWithEnvironment -Executable $cargoCommand.Source -Arguments $uiBuildArguments -WorkingDirectory $repoRoot -CargoHome $cargoHome -CargoTarget $cargoTarget -TempDir $tempDirectory -StdoutPath $uiBuildStdoutPath -StderrPath $uiBuildStderrPath
+        $script:Record.build.exit_code = $uiBuildProcess.ExitCode
+        $script:Record.build.stdout = [System.IO.File]::ReadAllText($uiBuildStdoutPath, [System.Text.Encoding]::UTF8)
+        $script:Record.build.stderr = [System.IO.File]::ReadAllText($uiBuildStderrPath, [System.Text.Encoding]::UTF8)
+        Write-RunRecord
+        if ($uiBuildProcess.ExitCode -ne 0) {
+            throw "Release UI and worker build failed with exit code $($uiBuildProcess.ExitCode)."
+        }
+
+        $uiArtifactPath = $null
+        $workerArtifactPath = $null
+        foreach ($line in ($script:Record.build.stdout -split '\r?\n')) {
+            if ([string]::IsNullOrWhiteSpace($line)) {
+                continue
+            }
+            try {
+                $message = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+            } catch {
+                continue
+            }
+            if ($message.reason -ne 'compiler-artifact' -or -not $message.executable) {
+                continue
+            }
+            $kinds = @($message.target.kind)
+            if ($kinds -notcontains 'bin') {
+                continue
+            }
+            if ($message.target.name -eq 'optimi-ez') {
+                $uiArtifactPath = [string]$message.executable
+            } elseif ($message.target.name -eq 'optimi-worker') {
+                $workerArtifactPath = [string]$message.executable
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($uiArtifactPath) -or [string]::IsNullOrWhiteSpace($workerArtifactPath)) {
+            throw 'Expected release UI and worker executables from the build output.'
+        }
+        $uiArtifactPath = [System.IO.Path]::GetFullPath($uiArtifactPath)
+        $workerArtifactPath = [System.IO.Path]::GetFullPath($workerArtifactPath)
+        foreach ($artifactPath in @($uiArtifactPath, $workerArtifactPath)) {
+            if (-not (Test-Path -LiteralPath $artifactPath -PathType Leaf)) {
+                throw "Cargo reported a missing release executable: $artifactPath"
+            }
+            Assert-RunPath -Path $artifactPath
+        }
+        $script:Record.build.artifact = $uiArtifactPath
+        $script:Record.build.worker_artifact = $workerArtifactPath
+        $script:Record.ui.artifacts = [ordered]@{
+            ui = Get-ArtifactIdentity -Path $uiArtifactPath
+            worker = Get-ArtifactIdentity -Path $workerArtifactPath
+        }
+        Write-RunRecord
+
+        $manifestArguments = @('test', '--locked', '--release', '-p', 'optimi-ez', '--test', 'ui_manifest', '--', '--nocapture')
+        $manifestStdoutPath = Join-Path $runDirectory 'ui-manifest.stdout'
+        $manifestStderrPath = Join-Path $runDirectory 'ui-manifest.stderr'
+        Assert-RunPath -Path $manifestStdoutPath
+        Assert-RunPath -Path $manifestStderrPath
+        $manifestProcess = Invoke-CargoWithEnvironment -Executable $cargoCommand.Source -Arguments $manifestArguments -WorkingDirectory $repoRoot -CargoHome $cargoHome -CargoTarget $cargoTarget -TempDir $tempDirectory -StdoutPath $manifestStdoutPath -StderrPath $manifestStderrPath
+        $manifestStdout = [System.IO.File]::ReadAllText($manifestStdoutPath, [System.Text.Encoding]::UTF8)
+        $manifestStderr = [System.IO.File]::ReadAllText($manifestStderrPath, [System.Text.Encoding]::UTF8)
+        $script:Record.ui.manifest_verification = [ordered]@{
+            command = [ordered]@{
+                executable = $cargoCommand.Source
+                arguments = $manifestArguments
+                working_directory = $repoRoot
+                environment = [ordered]@{ RUSTFLAGS = '-C target-feature=+crt-static'; CARGO_HOME = $cargoHome; CARGO_TARGET_DIR = $cargoTarget }
+            }
+            artifact = $uiArtifactPath
+            exit_code = $manifestProcess.ExitCode
+            stdout = $manifestStdout
+            stderr = $manifestStderr
+        }
+        Write-RunRecord
+        if ($manifestProcess.ExitCode -ne 0) {
+            throw "ui_manifest test failed with exit code $($manifestProcess.ExitCode)."
+        }
+
+        $guestScriptHostPath = Join-Path $repoRoot 'scripts\verify-ui-privilege.ps1'
+        if (-not (Test-Path -LiteralPath $guestScriptHostPath -PathType Leaf)) {
+            throw "The guest UI verification script was not found at '$guestScriptHostPath'."
+        }
+        $guestWorkDirectory = Join-Path 'C:\vmtest' $runId
+        $guestExePath = Join-Path $guestWorkDirectory 'optimi-ez.exe'
+        $guestWorkerPath = Join-Path $guestWorkDirectory 'optimi-worker.exe'
+        $guestScriptPath = Join-Path $guestWorkDirectory 'verify-ui-privilege.ps1'
+        $authArguments = Get-GuestAuthArguments
+
+        $makeGuestDirectoryArguments = @('guestcontrol', $script:VmName, 'mkdir', '--parents') + $authArguments + @($guestWorkDirectory)
+        $null = Invoke-GuestFileTransfer -Arguments $makeGuestDirectoryArguments
+
+        $copyUiArguments = @('guestcontrol', $script:VmName, 'copyto') + $authArguments + @($uiArtifactPath, $guestExePath)
+        $script:Record.commands.copyto_ui_executable = @('VBoxManage', '--nologo') + $copyUiArguments
+        $null = Invoke-GuestFileTransfer -Arguments $copyUiArguments
+        $copyWorkerArguments = @('guestcontrol', $script:VmName, 'copyto') + $authArguments + @($workerArtifactPath, $guestWorkerPath)
+        $script:Record.commands.copyto_ui_worker = @('VBoxManage', '--nologo') + $copyWorkerArguments
+        $null = Invoke-GuestFileTransfer -Arguments $copyWorkerArguments
+        $copyScriptArguments = @('guestcontrol', $script:VmName, 'copyto') + $authArguments + @($guestScriptHostPath, $guestScriptPath)
+        $script:Record.commands.copyto_guest_script = @('VBoxManage', '--nologo') + $copyScriptArguments
+        $null = Invoke-GuestFileTransfer -Arguments $copyScriptArguments
+        Write-RunRecord
+
+        $normalStdoutHostPath = Join-Path $runDirectory 'normal-guestcontrol.stdout'
+        $normalStderrHostPath = Join-Path $runDirectory 'normal-guestcontrol.stderr'
+        $normalResultHostPath = Join-Path $runDirectory 'normal-result.json'
+        foreach ($path in @($normalStdoutHostPath, $normalStderrHostPath, $normalResultHostPath)) {
+            Assert-RunPath -Path $path
+        }
+        $normalGuestArguments = @(
+            'guestcontrol', $script:VmName, 'run',
+            '--exe=C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+        ) + $authArguments + @(
+            '--wait-stdout', '--wait-stderr', '--timeout=300000', '--',
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guestScriptPath,
+            '-Mode', 'normal', '-WorkDirectory', $guestWorkDirectory, '-Executable', $guestExePath
+        )
+        $script:Record.commands.ui_normal_run = @('VBoxManage', '--nologo') + $normalGuestArguments
+        $script:Record.test.command = [ordered]@{
+            executable = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+            arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guestScriptPath, '-Mode', 'normal', '-WorkDirectory', $guestWorkDirectory, '-Executable', $guestExePath)
+            guest_work_directory = $guestWorkDirectory
+        }
+        $normalRun = Start-VBoxBackground -Arguments $normalGuestArguments -StdoutPath $normalStdoutHostPath -StderrPath $normalStderrHostPath
+        $normalProcess = $normalRun.Process
+        $markerGuestPath = Join-Path $guestWorkDirectory 'uac-pending.marker'
+        $markerSeen = Wait-ForGuestPath -GuestPath $markerGuestPath -TimeoutSeconds 120 -ProcessToWatch $normalProcess
+        if ($markerSeen) {
+            Start-Sleep -Seconds 2
+            $uacPromptScreenshotPath = Join-Path $runDirectory 'uac-prompt.png'
+            Assert-RunPath -Path $uacPromptScreenshotPath
+            $screenshotArguments = @('controlvm', $script:VmName, 'screenshotpng', $uacPromptScreenshotPath)
+            $script:Record.commands.uac_prompt_screenshot = @('VBoxManage', '--nologo') + $screenshotArguments
+            $null = Invoke-VBox -Arguments $screenshotArguments
+            if (Test-Path -LiteralPath $uacPromptScreenshotPath -PathType Leaf) {
+                $screenshotItem = Get-Item -LiteralPath $uacPromptScreenshotPath
+                $script:Record.ui.uac_prompt_screenshot = [ordered]@{
+                    path = $uacPromptScreenshotPath
+                    sha256 = (Get-FileHash -LiteralPath $uacPromptScreenshotPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                    length = $screenshotItem.Length
+                }
+            }
+            $cancelKeyArguments = @('controlvm', $script:VmName, 'keyboardputscancode', '1c', '9c')
+            $script:Record.commands.uac_cancel_key = @('VBoxManage', '--nologo') + $cancelKeyArguments
+            $null = Invoke-VBox -Arguments $cancelKeyArguments
+            $script:Record.ui.uac_cancel_key = $true
+            Write-RunRecord
+        }
+        if (-not $normalProcess.WaitForExit(180000)) {
+            try { $normalProcess.Kill() } catch { }
+            throw 'Normal UI phase timed out in the guest.'
+        }
+        $normalProcess.WaitForExit()
+        $normalStdout = $normalRun.StdoutTask.Result
+        $normalStderr = $normalRun.StderrTask.Result
+        [System.IO.File]::WriteAllText($normalStdoutHostPath, $normalStdout, $script:Utf8NoBom)
+        [System.IO.File]::WriteAllText($normalStderrHostPath, $normalStderr, $script:Utf8NoBom)
+        $normalExitCode = $normalProcess.ExitCode
+        $script:Record.test.guestcontrol_exit_code = $normalExitCode
+        $script:Record.test.stdout = $normalStdout
+        $script:Record.test.stderr = $normalStderr
+        $script:Record.ui['normal_control'] = [ordered]@{
+            exit_code = $normalExitCode
+            stdout = $normalStdout
+            stderr = $normalStderr
+            uac_cancel_marker_seen = $markerSeen
+        }
+        $copyFromNormalArguments = @('guestcontrol', $script:VmName, 'copyfrom') + $authArguments + @((Join-Path $guestWorkDirectory 'normal-result.json'), $normalResultHostPath)
+        $script:Record.commands.copyfrom_normal_result = @('VBoxManage', '--nologo') + $copyFromNormalArguments
+        $normalResultCopied = $false
+        try {
+            $null = Invoke-GuestFileTransfer -Arguments $copyFromNormalArguments
+            $normalResultCopied = $true
+        } catch {
+            if ($markerSeen) {
+                throw "Normal UI phase did not produce normal-result.json (exit=$normalExitCode): $($_.Exception.Message)"
+            }
+        }
+        $normalResult = $null
+        if ($normalResultCopied) {
+            $normalResult = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($normalResultHostPath, [System.Text.Encoding]::UTF8))
+            $script:Record.ui.normal_launch = $normalResult
+            Write-RunRecord
+        }
+        if (-not $markerSeen) {
+            throw "Normal UI phase did not reach the UAC cancel marker (exit=$normalExitCode): $normalStderr"
+        }
+        if (-not [bool]$normalResult.passed -or $normalExitCode -ne 0) {
+            throw "Normal UI phase failed: $(@($normalResult.failures) -join '; ')"
+        }
+
+        $elevatedStdoutHostPath = Join-Path $runDirectory 'elevated-guestcontrol.stdout'
+        $elevatedStderrHostPath = Join-Path $runDirectory 'elevated-guestcontrol.stderr'
+        $elevatedResultHostPath = Join-Path $runDirectory 'elevated-result.json'
+        foreach ($path in @($elevatedStdoutHostPath, $elevatedStderrHostPath, $elevatedResultHostPath)) {
+            Assert-RunPath -Path $path
+        }
+        $elevatedGuestArguments = @(
+            'guestcontrol', $script:VmName, 'run',
+            '--exe=C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+        ) + $authArguments + @(
+            '--wait-stdout', '--wait-stderr', '--timeout=240000', '--',
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guestScriptPath,
+            '-Mode', 'elevate-request', '-WorkDirectory', $guestWorkDirectory, '-Executable', $guestExePath
+        )
+        $script:Record.commands.ui_elevated_trigger = @('VBoxManage', '--nologo') + $elevatedGuestArguments
+        $elevatedRun = Start-VBoxBackground -Arguments $elevatedGuestArguments -StdoutPath $elevatedStdoutHostPath -StderrPath $elevatedStderrHostPath
+        $elevatedProcess = $elevatedRun.Process
+        $elevateMarkerGuestPath = Join-Path $guestWorkDirectory 'elev-request.marker'
+        $elevateMarkerSeen = Wait-ForGuestPath -GuestPath $elevateMarkerGuestPath -TimeoutSeconds 60 -ProcessToWatch $elevatedProcess
+        if ($elevateMarkerSeen) {
+            Start-Sleep -Seconds 4
+            $uacElevatedScreenshotPath = Join-Path $runDirectory 'uac-elevated.png'
+            Assert-RunPath -Path $uacElevatedScreenshotPath
+            $elevatedScreenshotArguments = @('controlvm', $script:VmName, 'screenshotpng', $uacElevatedScreenshotPath)
+            $script:Record.commands.uac_elevated_screenshot = @('VBoxManage', '--nologo') + $elevatedScreenshotArguments
+            $null = Invoke-VBox -Arguments $elevatedScreenshotArguments
+            if (Test-Path -LiteralPath $uacElevatedScreenshotPath -PathType Leaf) {
+                $elevatedScreenshotItem = Get-Item -LiteralPath $uacElevatedScreenshotPath
+                $script:Record.ui.uac_elevated_screenshot = [ordered]@{
+                    path = $uacElevatedScreenshotPath
+                    sha256 = (Get-FileHash -LiteralPath $uacElevatedScreenshotPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                    length = $elevatedScreenshotItem.Length
+                }
+            }
+            $approveKeyArguments = @('controlvm', $script:VmName, 'keyboardputscancode', '38', '15', '95', 'b8')
+            $script:Record.commands.uac_approve_key = @('VBoxManage', '--nologo') + $approveKeyArguments
+            $null = Invoke-VBox -Arguments $approveKeyArguments
+            $script:Record.ui.uac_approve_key = $true
+            Write-RunRecord
+        }
+        if (-not $elevatedProcess.WaitForExit(180000)) {
+            try { $elevatedProcess.Kill() } catch { }
+            throw 'Elevated-parent phase timed out in the guest.'
+        }
+        $elevatedProcess.WaitForExit()
+        $elevatedStdout = $elevatedRun.StdoutTask.Result
+        $elevatedStderr = $elevatedRun.StderrTask.Result
+        [System.IO.File]::WriteAllText($elevatedStdoutHostPath, $elevatedStdout, $script:Utf8NoBom)
+        [System.IO.File]::WriteAllText($elevatedStderrHostPath, $elevatedStderr, $script:Utf8NoBom)
+        $elevatedExitCode = $elevatedProcess.ExitCode
+        $script:Record.ui.elevated_trigger_exit_code = $elevatedExitCode
+        $script:Record.ui['elevated_control'] = [ordered]@{
+            exit_code = $elevatedExitCode
+            stdout = $elevatedStdout
+            stderr = $elevatedStderr
+            elevate_request_marker_seen = $elevateMarkerSeen
+        }
+        if (-not $elevateMarkerSeen) {
+            throw "Elevated-parent phase did not reach the UAC approval marker (exit=$elevatedExitCode): $elevatedStderr"
+        }
+        $copyFromElevatedArguments = @('guestcontrol', $script:VmName, 'copyfrom') + $authArguments + @((Join-Path $guestWorkDirectory 'elevated-result.json'), $elevatedResultHostPath)
+        $script:Record.commands.copyfrom_elevated_result = @('VBoxManage', '--nologo') + $copyFromElevatedArguments
+        try {
+            $null = Invoke-GuestFileTransfer -Arguments $copyFromElevatedArguments
+        } catch {
+            throw "Elevated-parent phase did not produce elevated-result.json (exit=$elevatedExitCode): $($_.Exception.Message)"
+        }
+        $elevatedResult = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($elevatedResultHostPath, [System.Text.Encoding]::UTF8))
+        $script:Record.ui.elevated_parent = $elevatedResult
+        $script:Record.test.exit_code = 0
+        Write-RunRecord
+        if (-not [bool]$elevatedResult.passed -or $elevatedExitCode -ne 0) {
+            throw "Elevated-parent phase failed: $(@($elevatedResult.failures) -join '; ')"
+        }
+    } else {
     $buildArguments = @('test', '--locked', '-p', 'optimi-windows', '--test', $parameters.Test, '--no-run', '--message-format=json')
     $script:Record.build.command = [ordered]@{
         executable = $cargoCommand.Source
@@ -923,6 +1357,7 @@ try {
         throw "Guest test exit code was not an integer: '$exitCodeText'."
     }
     $script:Record.test.exit_code = [int]$exitCodeText
+    }
     Write-RunRecord
 } catch {
     $operationError = $_.Exception.Message
