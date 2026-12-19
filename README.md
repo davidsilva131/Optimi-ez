@@ -67,7 +67,7 @@ The interface uses Node.js's built-in test runner. The npm dependencies are only
 npm test
 ```
 
-The command runs `ui/main.test.mjs` with `node --test` and covers 26 tests.
+The command runs `ui/main.test.mjs` with `node --test` and covers 58 tests.
 
 The domain and adapters are tested with Cargo:
 
@@ -77,7 +77,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-`cargo test` runs 188 tests; 2 are ignored because they only run in the disposable VM. Domain write tests use an in-memory fake adapter. The real adapter's write test applies and undoes DiagTrack, requires an elevated shell and does not run without the explicit gate:
+`cargo test` runs 444 tests; 3 are ignored because they only run in the disposable VM. Domain write tests use an in-memory fake adapter. The real adapter's write test applies and undoes DiagTrack, requires an elevated shell and does not run without the explicit gate:
 
 ```bash
 OPTIMI_VM_WRITE_TEST=1 cargo test -p optimi-windows --test windows_write -- --ignored

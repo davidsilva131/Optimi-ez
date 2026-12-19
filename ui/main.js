@@ -969,6 +969,10 @@
     return location.path;
   }
 
+  function entryLocationReachable(location) {
+    return Boolean(location && location.availability === "reachable");
+  }
+
   function originText(origin) {
     if (!origin) {
       return t("value.unavailable");
@@ -1048,19 +1052,22 @@
     if (profile && profile.status === "available") {
       const controls = document.createElement("div");
       controls.className = "action-controls";
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "button";
-      button.textContent = t("library.profile.select", {
-        profileId: profileName(profile.profile_id)
-      });
-      button.addEventListener("click", () => previewProfile(profile.profile_id));
+      if (entryLocationReachable(entry.location)) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "button";
+        button.textContent = t("library.profile.select", {
+          profileId: profileName(profile.profile_id)
+        });
+        button.addEventListener("click", () => previewProfile(profile.profile_id));
+        controls.append(button);
+      }
       const available = document.createElement("p");
       available.className = "action-consent";
       available.textContent = t("library.profile.available", {
         profileId: profileName(profile.profile_id)
       });
-      controls.append(button, available);
+      controls.append(available);
       card.append(controls);
     } else {
       const reason = document.createElement("p");
