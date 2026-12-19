@@ -1,5 +1,6 @@
 pub mod custom_profiles;
 pub mod discovery;
+mod privilege;
 pub mod session;
 
 use std::path::PathBuf;
@@ -394,6 +395,12 @@ fn clear_history(state: State<'_, AppState>) -> UiOutcome<ClearedHistory> {
 }
 
 pub fn run() {
+    if let Err(refusal) =
+        privilege::startup_privilege_policy(privilege::current_ui_privilege_state())
+    {
+        privilege::show_startup_diagnostic(refusal);
+        std::process::exit(1);
+    }
     let builder = tauri::Builder::default()
         .setup(|app| {
             let worker = WorkerClient::new(PipeTransport::new(PipeSpec {
