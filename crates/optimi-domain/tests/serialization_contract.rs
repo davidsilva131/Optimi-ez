@@ -8,9 +8,9 @@ use optimi_domain::command::{
 use optimi_domain::id::{ActionId, ProfileId, ProfileRunId, TransactionId};
 use optimi_domain::journal::{ClearedHistory, JournalOperation, JournalRecord};
 use optimi_domain::model::{
-    Gate, Observation, OperationSnapshot, PrinterPresence, ReadFailure, ServiceRunState,
-    ServiceSnapshot, ServiceStartType, ServiceState, VerifiedChange, WindowsIdentity,
-    WindowsProductType, WindowsVersion,
+    Gate, Observation, OperationSnapshot, PreviewWarning, PrinterPresence, ReadFailure,
+    ServiceRunState, ServiceSnapshot, ServiceStartType, ServiceState, VerifiedChange,
+    WindowsIdentity, WindowsProductType, WindowsVersion,
 };
 use optimi_domain::profile_run::{
     ActionRunResult, ProfileRun, ProfileRunOrigin, ProfileRunPhase, ProfileSelectionSnapshot,
@@ -184,6 +184,15 @@ fn a_gate_refusal_carries_the_gate() {
 }
 
 #[test]
+fn a_preview_warning_serializes_its_kind() {
+    assert_eq!(
+        serde_json::to_value(PreviewWarning::AntiCheatInstalledStopped)
+            .expect("preview warning serializes"),
+        json!("anti_cheat_installed_stopped")
+    );
+}
+
+#[test]
 fn printer_presence_serializes_its_three_states() {
     assert_eq!(
         serde_json::to_value(PrinterPresence::None).expect("printer presence serializes"),
@@ -282,6 +291,7 @@ fn a_journal_record_carries_its_optional_profile_run_id() {
             account: "player".to_owned(),
             domain: Some("TEST".to_owned()),
         },
+        elevated_identity: None,
         state: optimi_domain::journal::TransactionState::Verified,
         operation: JournalOperation::Service {
             service: "DiagTrack".to_owned(),
@@ -309,10 +319,17 @@ fn a_journal_record_carries_its_optional_profile_run_id() {
 
     let legacy = serde_json::to_value(&record).expect("legacy record serializes");
     assert!(legacy.get("profile_run_id").is_none());
+    assert!(legacy.get("elevated_identity").is_none());
 
     record.profile_run_id = Some(ProfileRunId::parse("run-1").expect("profile run id is valid"));
+    record.elevated_identity = Some(WindowsIdentity {
+        account: "administrator".to_owned(),
+        domain: Some("TEST".to_owned()),
+    });
     let owned = serde_json::to_value(&record).expect("owned record serializes");
     assert_eq!(owned["profile_run_id"], "run-1");
+    assert_eq!(owned["interactive_identity"]["account"], "player");
+    assert_eq!(owned["elevated_identity"]["account"], "administrator");
 }
 
 #[test]

@@ -42,7 +42,7 @@ La interfaz corre como `asInvoker`. Al aplicar un cambio, Windows pide UAC y ent
 
 El catálogo es cerrado y no contiene acciones irreversibles. La aplicación no promete FPS, latencia ni mejoras porcentuales. Todavía no la uses para cambiar servicios en un equipo que no sea una VM de prueba.
 
-Las decisiones de diseño están en los [ADR-0001](docs/adr/0001-reversibilidad-estricta-journal-y-verificacion.md), [ADR-0002](docs/adr/0002-catalogo-cerrado-sin-acciones-irreversibles.md), [ADR-0003](docs/adr/0003-ui-sin-privilegios-con-worker-elevado.md), [ADR-0004](docs/adr/0004-journal-de-maquina-y-entrega-confiable-al-worker.md) y [ADR-0005](docs/adr/0005-integridad-del-journal-y-clave-de-maquina.md); el vocabulario del dominio está en [CONTEXT.md](CONTEXT.md) y las notas para agentes en [docs/agents/domain.md](docs/agents/domain.md).
+Las decisiones de diseño están en los [ADR-0001](docs/adr/0001-reversibilidad-estricta-journal-y-verificacion.md), [ADR-0002](docs/adr/0002-catalogo-cerrado-sin-acciones-irreversibles.md), [ADR-0003](docs/adr/0003-ui-sin-privilegios-con-worker-elevado.md), [ADR-0004](docs/adr/0004-journal-de-maquina-y-entrega-confiable-al-worker.md), [ADR-0005](docs/adr/0005-integridad-del-journal-y-clave-de-maquina.md) y [ADR-0009](docs/adr/0009-support-gates.md); el vocabulario del dominio está en [CONTEXT.md](CONTEXT.md) y las notas para agentes en [docs/agents/domain.md](docs/agents/domain.md).
 
 ## Interfaz
 
@@ -67,7 +67,7 @@ La interfaz usa el runner integrado de Node.js. Las dependencias npm solo se nec
 npm test
 ```
 
-El comando ejecuta `ui/main.test.mjs` con `node --test` y cubre 58 pruebas.
+El comando ejecuta `ui/main.test.mjs` con `node --test` y cubre 60 pruebas.
 
 El dominio y los adaptadores se prueban con Cargo:
 
@@ -77,7 +77,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-`cargo test` ejecuta 444 pruebas; 3 están ignoradas porque solo corren en la VM desechable. Las pruebas de escritura del dominio usan un adaptador falso en memoria. La prueba de escritura del adaptador real aplica y deshace DiagTrack, exige una shell elevada y no corre sin el cerrojo explícito:
+`cargo test` ejecuta 461 pruebas; 3 están ignoradas porque solo corren en la VM desechable. Las pruebas de escritura del dominio usan un adaptador falso en memoria. La prueba de escritura del adaptador real aplica y deshace DiagTrack, exige una shell elevada y no corre sin el cerrojo explícito:
 
 ```bash
 OPTIMI_VM_WRITE_TEST=1 cargo test -p optimi-windows --test windows_write -- --ignored
@@ -95,9 +95,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-vm-harness.p
 
 `-h` muestra la ayuda y `--dry-run` imprime el plan sin acceder a la VM ni escribir archivos. La instantánea actual (nombre y UUID) debe coincidir con `--snapshot` (por defecto, `after-ac6`); si no coincide, el arnés aborta antes de detener o restaurar la VM. Cuando coincide, restaura y verifica la instantánea antes y después de la prueba. `-Force` permite continuar ante una discrepancia y restablece e inicia la VM desde la instantánea pedida antes de la prueba.
 
-`--test windows_write` sin los dos opt-ins —`-AllowWrite` y la variable del host `OPTIMI_VM_WRITE_TEST=1`— se ejecuta sin esa variable en el guest. La prueba se niega antes de tocar DiagTrack; el JSON registra `mode: non_destructive` y el proceso termina con el código de rechazo de la prueba. `-AllowWrite` por sí solo o la variable del host por sí sola no habilitan escrituras.
+`--test windows_write` y `--test windows_registry` sin los dos opt-ins —`-AllowWrite` y la variable del host `OPTIMI_VM_WRITE_TEST=1`— se ejecutan sin esa variable y sin elevación en el guest. Cada prueba se niega antes de escribir —`windows_write` antes de tocar DiagTrack y `windows_registry` antes de tocar su fixture de registro—; el JSON registra `mode: non_destructive` y el proceso termina con el código de rechazo de la prueba. `-AllowWrite` por sí solo o la variable del host por sí sola no habilitan escrituras, y `-AllowWrite` solo se acepta con una prueba de escritura.
 
-Para habilitar deliberadamente la prueba destructiva, solo en una VM desechable:
+Para habilitar deliberadamente una prueba destructiva (`windows_write` o `windows_registry`), solo en una VM desechable:
 
 ```powershell
 $env:OPTIMI_VM_WRITE_TEST = '1'
@@ -105,7 +105,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-vm-harness.p
 Remove-Item Env:OPTIMI_VM_WRITE_TEST
 ```
 
-Esta combinación pasa el valor del host al guest sin modificarlo; la prueba aplica y deshace DiagTrack. El proceso del guest también debe tener integridad alta.
+Esta combinación pasa el valor del host al guest sin modificarlo; `windows_write` aplica y deshace DiagTrack, y `windows_registry` escribe, restaura y elimina el valor de su fixture de registro. Cuando `windows_write` está armado, el arnés escribe un lanzador `.cmd` en el directorio de trabajo del guest y lo dispara mediante `Start-Process -Verb RunAs`, sondea `consent.exe` en el guest, guarda una captura del aviso de UAC en el directorio de la ejecución, lo aprueba con el patrón de teclado, espera a que termine y copia stdout, stderr y el código de salida de la prueba de vuelta a `run.json`. El lanzador elevado también captura `whoami /groups` como evidencia de integridad; el arnés falla de forma ruidosa si el aviso de UAC no aparece o el lanzamiento elevado falla, y la instantánea se restaura y verifica después. `windows_registry` sigue por la ruta no elevada de GuestControl.
 
 ## Licencia
 

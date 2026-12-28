@@ -172,6 +172,7 @@ pub struct JournalRecord {
     pub action_id: ActionId,
     pub windows_version: WindowsVersion,
     pub interactive_identity: WindowsIdentity,
+    pub elevated_identity: Option<WindowsIdentity>,
     pub state: TransactionState,
     pub operation: JournalOperation,
 }
@@ -188,6 +189,8 @@ struct ServiceRecordWire {
     target: ServiceState,
     windows_version: WindowsVersion,
     interactive_identity: WindowsIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elevated_identity: Option<WindowsIdentity>,
     state: TransactionState,
     observed: Observation<ServiceState>,
 }
@@ -204,6 +207,8 @@ struct RegistryRecordWire {
     target: RegistryData,
     windows_version: WindowsVersion,
     interactive_identity: WindowsIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elevated_identity: Option<WindowsIdentity>,
     state: TransactionState,
     observed: Observation<RegistrySnapshot>,
 }
@@ -235,6 +240,7 @@ impl Serialize for JournalRecord {
                 target: *target,
                 windows_version: self.windows_version.clone(),
                 interactive_identity: self.interactive_identity.clone(),
+                elevated_identity: self.elevated_identity.clone(),
                 state: self.state,
                 observed: observed.clone(),
             }
@@ -253,6 +259,7 @@ impl Serialize for JournalRecord {
                 target: target.clone(),
                 windows_version: self.windows_version.clone(),
                 interactive_identity: self.interactive_identity.clone(),
+                elevated_identity: self.elevated_identity.clone(),
                 state: self.state,
                 observed: observed.clone(),
             }
@@ -273,6 +280,7 @@ impl<'de> Deserialize<'de> for JournalRecord {
                 action_id: record.action_id,
                 windows_version: record.windows_version,
                 interactive_identity: record.interactive_identity,
+                elevated_identity: record.elevated_identity,
                 state: record.state,
                 operation: JournalOperation::Service {
                     service: record.service,
@@ -287,6 +295,7 @@ impl<'de> Deserialize<'de> for JournalRecord {
                 action_id: record.action_id,
                 windows_version: record.windows_version,
                 interactive_identity: record.interactive_identity,
+                elevated_identity: record.elevated_identity,
                 state: record.state,
                 operation: JournalOperation::Registry {
                     setting: record.setting_id,
@@ -835,6 +844,7 @@ mod tests {
                 account: "player".to_owned(),
                 domain: None,
             },
+            elevated_identity: None,
             state: TransactionState::Applying,
             operation: JournalOperation::Service {
                 service: "DiagTrack".to_owned(),
@@ -936,6 +946,7 @@ mod tests {
                 account: "player".to_owned(),
                 domain: None,
             },
+            elevated_identity: None,
             state: TransactionState::Verified,
             operation: JournalOperation::Registry {
                 setting: RegistrySettingId::ProvisionalDwordFixture,
@@ -975,6 +986,7 @@ mod tests {
                 account: "player".to_owned(),
                 domain: None,
             },
+            elevated_identity: None,
             state: TransactionState::Applying,
             operation: JournalOperation::Registry {
                 setting: RegistrySettingId::ProvisionalDwordFixture,

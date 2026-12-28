@@ -43,6 +43,10 @@ impl SystemAdapter for FakeAdapter {
         Ok(identity())
     }
 
+    fn elevated_identity(&self) -> Result<WindowsIdentity, ReadFailure> {
+        Ok(identity())
+    }
+
     fn service_state(&self, _: &str) -> Result<ServiceState, ReadFailure> {
         Ok(*lock(&self.state))
     }
@@ -135,6 +139,7 @@ fn record() -> JournalRecord {
         action_id: ActionId::parse("diagtrack-privacy").expect("action id is valid"),
         windows_version: windows_version(),
         interactive_identity: identity(),
+        elevated_identity: None,
         state: TransactionState::Applying,
         operation: JournalOperation::Service {
             service: "DiagTrack".to_owned(),

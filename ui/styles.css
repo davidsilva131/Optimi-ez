@@ -708,6 +708,18 @@
     padding-left: calc(var(--spacing) * 3);
     color: var(--color-muted);
   }
+  .preview-warning {
+    border-radius: var(--radius-control);
+    border-style: var(--tw-border-style);
+    border-width: 1px;
+    border-color: var(--color-warning-border);
+    background-color: var(--color-warning-surface);
+    padding-inline: calc(var(--spacing) * 3);
+    padding-block: calc(var(--spacing) * 2);
+    font-size: var(--text-detail);
+    line-height: var(--tw-leading, var(--text-detail--line-height));
+    color: var(--color-warning);
+  }
   .action-controls {
     margin-bottom: calc(var(--spacing) * 3.5);
     display: flex;

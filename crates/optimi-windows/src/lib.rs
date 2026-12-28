@@ -16,7 +16,12 @@ use optimi_domain::model::{
 };
 use optimi_domain::registry::{RegistryData, RegistrySettingId, RegistrySnapshot};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
-use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_SUCCESS, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, LookupAccountSidW, PSID, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -38,6 +43,7 @@ use windows::Win32::System::Services::{
     SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_SYSTEM_START, StartServiceW,
 };
 use windows::Win32::System::SystemInformation::{OSVERSIONINFOEXW, OSVERSIONINFOW};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{GUID, PCWSTR, PWSTR};
 
 const PRODUCT_TYPE_WORKSTATION: u8 = 1;
@@ -50,7 +56,14 @@ const ANTI_CHEAT_PROCESSES: [&str; 4] = [
     "easyanticheat_eos.exe",
     "beservice.exe",
 ];
-const ANTI_CHEAT_SERVICES: [&str; 5] = ["vgc", "vgk", "EasyAntiCheat_EOS", "BEService", "BEDaisy"];
+const ANTI_CHEAT_SERVICES: [&str; 6] = [
+    "vgc",
+    "vgk",
+    "EasyAntiCheat_EOS",
+    "BEService",
+    "BEDaisy",
+    "BEDaisy.sys",
+];
 const SERVICE_STATE_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVICE_STATE_INITIAL_INTERVAL: Duration = Duration::from_millis(50);
 const SERVICE_STATE_MAX_INTERVAL: Duration = Duration::from_secs(1);
@@ -86,6 +99,10 @@ impl SystemAdapter for WindowsSystemAdapter {
             account,
             domain: (!domain.is_empty()).then_some(domain),
         })
+    }
+
+    fn elevated_identity(&self) -> Result<WindowsIdentity, ReadFailure> {
+        process_token_identity()
     }
 
     fn service_state(&self, service: &str) -> Result<ServiceState, ReadFailure> {
@@ -136,21 +153,12 @@ impl SystemAdapter for WindowsSystemAdapter {
 
     fn anti_cheat_state(&self) -> Result<AntiCheatState, ReadFailure> {
         let process_live = anti_cheat_process_live()?;
-        let mut installed = process_live;
-        let mut active = process_live;
-        for service in ANTI_CHEAT_SERVICES {
-            match self.service_state(service) {
-                Ok(state) => {
-                    installed = true;
-                    if state.run_state == ServiceRunState::Running {
-                        active = true;
-                    }
-                }
-                Err(ReadFailure::NotFound) => {}
-                Err(failure) => return Err(failure),
-            }
-        }
-        Ok(AntiCheatState { active, installed })
+        anti_cheat_state_from(
+            process_live,
+            ANTI_CHEAT_SERVICES
+                .iter()
+                .map(|service| self.service_state(service)),
+        )
     }
 
     fn printer_presence(&self) -> PrinterPresence {
@@ -209,6 +217,79 @@ impl SystemAdapter for WindowsSystemAdapter {
         let definition = setting.definition();
         registry::delete(definition.hive, definition.key_path, definition.value_name)
     }
+}
+
+fn process_token_identity() -> Result<WindowsIdentity, ReadFailure> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.map_err(map_error)?;
+    let result = current_token_user(token);
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    result
+}
+
+fn current_token_user(token: HANDLE) -> Result<WindowsIdentity, ReadFailure> {
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed == 0 {
+        return Err(ReadFailure::InvalidData);
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+    }
+    .map_err(map_error)?;
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    account_for_sid(user.User.Sid)
+}
+
+fn account_for_sid(sid: PSID) -> Result<WindowsIdentity, ReadFailure> {
+    let mut name_length = 0u32;
+    let mut domain_length = 0u32;
+    let mut usage = SID_NAME_USE::default();
+    let _ = unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            None,
+            &mut name_length,
+            None,
+            &mut domain_length,
+            &mut usage,
+        )
+    };
+    if name_length == 0 {
+        return Err(ReadFailure::InvalidData);
+    }
+    let mut name = vec![0u16; name_length.max(1) as usize];
+    let mut domain = vec![0u16; domain_length.max(1) as usize];
+    unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut name_length,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut domain_length,
+            &mut usage,
+        )
+    }
+    .map_err(map_error)?;
+    let account =
+        String::from_utf16(&name[..name_length as usize]).map_err(|_| ReadFailure::InvalidData)?;
+    let domain = String::from_utf16(&domain[..domain_length as usize])
+        .map_err(|_| ReadFailure::InvalidData)?;
+    Ok(WindowsIdentity {
+        account,
+        domain: (!domain.is_empty()).then_some(domain),
+    })
 }
 
 fn wts_string(class: WTS_INFO_CLASS) -> Result<String, ReadFailure> {
@@ -424,6 +505,29 @@ fn service_start_type(value: ServiceStartType) -> Option<SERVICE_START_TYPE> {
     }
 }
 
+fn anti_cheat_state_from(
+    process_live: bool,
+    services: impl IntoIterator<Item = Result<ServiceState, ReadFailure>>,
+) -> Result<AntiCheatState, ReadFailure> {
+    let mut installed = process_live;
+    let mut active = process_live;
+    for state in services {
+        match state {
+            Ok(state) => {
+                installed = true;
+                match state.run_state {
+                    ServiceRunState::Running => active = true,
+                    ServiceRunState::Unknown => return Err(ReadFailure::InvalidData),
+                    _ => {}
+                }
+            }
+            Err(ReadFailure::NotFound) => {}
+            Err(failure) => return Err(failure),
+        }
+    }
+    Ok(AntiCheatState { active, installed })
+}
+
 fn anti_cheat_process_live() -> Result<bool, ReadFailure> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(map_error)?;
     let mut entry = PROCESSENTRY32W {
@@ -442,8 +546,18 @@ fn anti_cheat_process_live() -> Result<bool, ReadFailure> {
             live = true;
             break;
         }
-        if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
-            break;
+        match unsafe { Process32NextW(snapshot, &mut entry) } {
+            Ok(()) => {}
+            Err(error) => {
+                let code = win32_code(error);
+                if code == ERROR_NO_MORE_FILES.0 {
+                    break;
+                }
+                unsafe {
+                    let _ = CloseHandle(snapshot);
+                }
+                return Err(map_read_code(code));
+            }
         }
     }
     unsafe {
@@ -605,12 +719,142 @@ mod tests {
         assert_eq!(product_type(0), WindowsProductType::Unknown);
     }
 
+    fn service_state(run_state: ServiceRunState) -> ServiceState {
+        ServiceState {
+            run_state,
+            start_type: ServiceStartType::Manual,
+            delayed_start: false,
+        }
+    }
+
     #[test]
-    fn matches_anti_cheat_process_names_without_case_sensitivity() {
-        assert!(is_anti_cheat_process("vgc.exe"));
-        assert!(is_anti_cheat_process("VGC.EXE"));
-        assert!(is_anti_cheat_process("EasyAntiCheat_EOS.exe"));
+    fn monitors_every_supported_anti_cheat_service_and_driver_signal() {
+        for signal in [
+            "vgc",
+            "vgk",
+            "EasyAntiCheat_EOS",
+            "BEService",
+            "BEDaisy",
+            "BEDaisy.sys",
+        ] {
+            assert!(
+                ANTI_CHEAT_SERVICES.contains(&signal),
+                "missing monitored anti-cheat service {signal}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_every_supported_anti_cheat_process_without_case_sensitivity() {
+        for name in [
+            "vgc.exe",
+            "VGC.EXE",
+            "EasyAntiCheat_EOS.exe",
+            "easyanticheat_eos.exe",
+            "EasyAntiCheat.exe",
+            "BEService.exe",
+        ] {
+            assert!(
+                is_anti_cheat_process(name),
+                "anti-cheat process {name} was not recognized"
+            );
+        }
         assert!(!is_anti_cheat_process("explorer.exe"));
+    }
+
+    #[test]
+    fn installed_but_stopped_signals_are_inactive_components() {
+        let states = ANTI_CHEAT_SERVICES
+            .iter()
+            .map(|_| Ok(service_state(ServiceRunState::Stopped)));
+
+        let state = anti_cheat_state_from(false, states).expect("stopped signals are readable");
+
+        assert_eq!(
+            state,
+            AntiCheatState {
+                active: false,
+                installed: true
+            }
+        );
+    }
+
+    #[test]
+    fn every_running_service_signal_blocks_apply() {
+        for running in ANTI_CHEAT_SERVICES {
+            let states = ANTI_CHEAT_SERVICES.iter().map(|signal| {
+                if *signal == running {
+                    Ok(service_state(ServiceRunState::Running))
+                } else {
+                    Err(ReadFailure::NotFound)
+                }
+            });
+
+            let state = anti_cheat_state_from(false, states).expect("running signal is readable");
+
+            assert_eq!(
+                state,
+                AntiCheatState {
+                    active: true,
+                    installed: true
+                },
+                "running service {running} must block"
+            );
+        }
+    }
+
+    #[test]
+    fn a_live_anti_cheat_process_blocks_apply() {
+        let state =
+            anti_cheat_state_from(true, std::iter::empty()).expect("a live process is readable");
+
+        assert_eq!(
+            state,
+            AntiCheatState {
+                active: true,
+                installed: true
+            }
+        );
+    }
+
+    #[test]
+    fn absent_anti_cheat_signals_are_inactive_and_not_installed() {
+        let states = ANTI_CHEAT_SERVICES
+            .iter()
+            .map(|_| Err(ReadFailure::NotFound));
+
+        let state = anti_cheat_state_from(false, states).expect("absent services are not failures");
+
+        assert_eq!(
+            state,
+            AntiCheatState {
+                active: false,
+                installed: false
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_service_state_fails_closed() {
+        let result = anti_cheat_state_from(false, [Ok(service_state(ServiceRunState::Unknown))]);
+
+        assert_eq!(result, Err(ReadFailure::InvalidData));
+    }
+
+    #[test]
+    fn failed_service_queries_fail_closed() {
+        for failure in [
+            ReadFailure::AccessDenied,
+            ReadFailure::InvalidData,
+            ReadFailure::SystemError { code: 5 },
+        ] {
+            let result = anti_cheat_state_from(
+                false,
+                [Ok(service_state(ServiceRunState::Stopped)), Err(failure)],
+            );
+
+            assert_eq!(result, Err(failure));
+        }
     }
 
     #[test]

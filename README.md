@@ -42,7 +42,7 @@ The interface runs as `asInvoker`. When a change is applied, Windows prompts for
 
 The catalog is closed and contains no irreversible actions. The application makes no FPS, latency or percentage claims. Do not use it yet to change services on anything other than a test VM.
 
-Design decisions are recorded in [ADR-0001](docs/adr/0001-reversibilidad-estricta-journal-y-verificacion.md), [ADR-0002](docs/adr/0002-catalogo-cerrado-sin-acciones-irreversibles.md), [ADR-0003](docs/adr/0003-ui-sin-privilegios-con-worker-elevado.md), [ADR-0004](docs/adr/0004-journal-de-maquina-y-entrega-confiable-al-worker.md) and [ADR-0005](docs/adr/0005-integridad-del-journal-y-clave-de-maquina.md); domain vocabulary lives in [CONTEXT.md](CONTEXT.md) and agent notes in [docs/agents/domain.md](docs/agents/domain.md).
+Design decisions are recorded in [ADR-0001](docs/adr/0001-reversibilidad-estricta-journal-y-verificacion.md), [ADR-0002](docs/adr/0002-catalogo-cerrado-sin-acciones-irreversibles.md), [ADR-0003](docs/adr/0003-ui-sin-privilegios-con-worker-elevado.md), [ADR-0004](docs/adr/0004-journal-de-maquina-y-entrega-confiable-al-worker.md), [ADR-0005](docs/adr/0005-integridad-del-journal-y-clave-de-maquina.md) and [ADR-0009](docs/adr/0009-support-gates.md); domain vocabulary lives in [CONTEXT.md](CONTEXT.md) and agent notes in [docs/agents/domain.md](docs/agents/domain.md).
 
 ## Interface
 
@@ -67,7 +67,7 @@ The interface uses Node.js's built-in test runner. The npm dependencies are only
 npm test
 ```
 
-The command runs `ui/main.test.mjs` with `node --test` and covers 58 tests.
+The command runs `ui/main.test.mjs` with `node --test` and covers 60 tests.
 
 The domain and adapters are tested with Cargo:
 
@@ -77,7 +77,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-`cargo test` runs 444 tests; 3 are ignored because they only run in the disposable VM. Domain write tests use an in-memory fake adapter. The real adapter's write test applies and undoes DiagTrack, requires an elevated shell and does not run without the explicit gate:
+`cargo test` runs 461 tests; 3 are ignored because they only run in the disposable VM. Domain write tests use an in-memory fake adapter. The real adapter's write test applies and undoes DiagTrack, requires an elevated shell and does not run without the explicit gate:
 
 ```bash
 OPTIMI_VM_WRITE_TEST=1 cargo test -p optimi-windows --test windows_write -- --ignored
@@ -95,9 +95,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-vm-harness.p
 
 `-h` shows help and `--dry-run` prints the plan without touching the VM or writing files. The current snapshot (name and UUID) must match `--snapshot` (default `after-ac6`); otherwise the harness aborts before stopping or restoring the VM. When it matches, the harness restores and verifies the snapshot before and after the test. `-Force` continues despite a mismatch and restores and starts the VM from the requested snapshot before the test.
 
-`--test windows_write` without both opt-ins — `-AllowWrite` and the host variable `OPTIMI_VM_WRITE_TEST=1` — runs without that variable in the guest. The test refuses before touching DiagTrack; the JSON records `mode: non_destructive` and the process exits with the test's refusal code. `-AllowWrite` alone or the host variable alone does not enable writes.
+`--test windows_write` and `--test windows_registry` without both opt-ins — `-AllowWrite` and the host variable `OPTIMI_VM_WRITE_TEST=1` — run without that variable and without elevation in the guest. Each test refuses before writing — `windows_write` before touching DiagTrack and `windows_registry` before touching its registry fixture; the JSON records `mode: non_destructive` and the process exits with the test's refusal code. `-AllowWrite` alone or the host variable alone does not enable writes, and `-AllowWrite` is only accepted with a write test.
 
-To deliberately enable the destructive test, only in a disposable VM:
+To deliberately enable a destructive test (`windows_write` or `windows_registry`), only in a disposable VM:
 
 ```powershell
 $env:OPTIMI_VM_WRITE_TEST = '1'
@@ -105,7 +105,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-vm-harness.p
 Remove-Item Env:OPTIMI_VM_WRITE_TEST
 ```
 
-This combination passes the host value to the guest unchanged; the test applies and undoes DiagTrack. The guest process must also run at high integrity.
+This combination passes the host value to the guest unchanged; `windows_write` applies and undoes DiagTrack, and `windows_registry` writes, restores, and deletes its fixture registry value. When `windows_write` is armed, the harness writes a `.cmd` launcher into the guest work directory and triggers it through `Start-Process -Verb RunAs`, polls for `consent.exe` in the guest, saves a screenshot of the UAC prompt in the run directory, approves it with the keyboard pattern, waits for completion, and copies the test's stdout, stderr, and exit code back into `run.json`. The elevated launcher also captures `whoami /groups` as integrity evidence; the harness fails loudly if the UAC prompt never appears or the elevated launch fails, and the snapshot is restored and verified afterwards. `windows_registry` stays on the non-elevated GuestControl path.
 
 ## License
 
