@@ -42,7 +42,7 @@ The interface runs as `asInvoker`. When a change is applied, Windows prompts for
 
 The catalog is closed and contains no irreversible actions. The application makes no FPS, latency or percentage claims. Do not use it yet to change services on anything other than a test VM.
 
-Design decisions are recorded in [ADR-0001](docs/adr/0001-reversibilidad-estricta-journal-y-verificacion.md), [ADR-0002](docs/adr/0002-catalogo-cerrado-sin-acciones-irreversibles.md), [ADR-0003](docs/adr/0003-ui-sin-privilegios-con-worker-elevado.md), [ADR-0004](docs/adr/0004-journal-de-maquina-y-entrega-confiable-al-worker.md) and [ADR-0005](docs/adr/0005-integridad-del-journal-y-clave-de-maquina.md); domain vocabulary lives in [CONTEXT.md](CONTEXT.md) and agent notes in [docs/agents/domain.md](docs/agents/domain.md).
+Design decisions are recorded in [ADR-0001](docs/adr/0001-reversibilidad-estricta-journal-y-verificacion.md), [ADR-0002](docs/adr/0002-catalogo-cerrado-sin-acciones-irreversibles.md), [ADR-0003](docs/adr/0003-ui-sin-privilegios-con-worker-elevado.md), [ADR-0004](docs/adr/0004-journal-de-maquina-y-entrega-confiable-al-worker.md), [ADR-0005](docs/adr/0005-integridad-del-journal-y-clave-de-maquina.md) and [ADR-0009](docs/adr/0009-support-gates.md); domain vocabulary lives in [CONTEXT.md](CONTEXT.md) and agent notes in [docs/agents/domain.md](docs/agents/domain.md).
 
 ## Interface
 

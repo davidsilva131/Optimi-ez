@@ -42,7 +42,7 @@ La interfaz corre como `asInvoker`. Al aplicar un cambio, Windows pide UAC y ent
 
 El catálogo es cerrado y no contiene acciones irreversibles. La aplicación no promete FPS, latencia ni mejoras porcentuales. Todavía no la uses para cambiar servicios en un equipo que no sea una VM de prueba.
 
-Las decisiones de diseño están en los [ADR-0001](docs/adr/0001-reversibilidad-estricta-journal-y-verificacion.md), [ADR-0002](docs/adr/0002-catalogo-cerrado-sin-acciones-irreversibles.md), [ADR-0003](docs/adr/0003-ui-sin-privilegios-con-worker-elevado.md), [ADR-0004](docs/adr/0004-journal-de-maquina-y-entrega-confiable-al-worker.md) y [ADR-0005](docs/adr/0005-integridad-del-journal-y-clave-de-maquina.md); el vocabulario del dominio está en [CONTEXT.md](CONTEXT.md) y las notas para agentes en [docs/agents/domain.md](docs/agents/domain.md).
+Las decisiones de diseño están en los [ADR-0001](docs/adr/0001-reversibilidad-estricta-journal-y-verificacion.md), [ADR-0002](docs/adr/0002-catalogo-cerrado-sin-acciones-irreversibles.md), [ADR-0003](docs/adr/0003-ui-sin-privilegios-con-worker-elevado.md), [ADR-0004](docs/adr/0004-journal-de-maquina-y-entrega-confiable-al-worker.md), [ADR-0005](docs/adr/0005-integridad-del-journal-y-clave-de-maquina.md) y [ADR-0009](docs/adr/0009-support-gates.md); el vocabulario del dominio está en [CONTEXT.md](CONTEXT.md) y las notas para agentes en [docs/agents/domain.md](docs/agents/domain.md).
 
 ## Interfaz
 
