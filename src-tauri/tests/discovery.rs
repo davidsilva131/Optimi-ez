@@ -1652,36 +1652,45 @@ fn manual_selection_with_the_real_filesystem_keeps_fixture_bytes_unchanged() {
     assert_eq!(fs::read(&exe).expect("the executable is readable"), bytes);
 }
 
-#[test]
-fn manual_selection_module_has_no_launch_elevation_worker_or_write_calls() {
+const FORBIDDEN_DISCOVERY_TOKENS: [&str; 16] = [
+    "std::process",
+    "Command::new",
+    "ShellExecute",
+    "runas",
+    "WorkerClient",
+    "Session",
+    "ProfileRun",
+    "fs::write",
+    "File::create",
+    "OpenOptions",
+    "create_dir",
+    "remove_file",
+    "remove_dir",
+    "rename(",
+    "set_permissions",
+    "RegSetValue",
+];
+
+fn discovery_module_source(module: &str) -> String {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let source = fs::read_to_string(manifest.join("src").join("discovery").join("manual.rs"))
-        .expect("the manual discovery module is readable");
-    let forbidden = [
-        "std::process",
-        "Command::new",
-        "ShellExecute",
-        "runas",
-        "WorkerClient",
-        "Session",
-        "ProfileRun",
-        "fs::write",
-        "File::create",
-        "OpenOptions",
-        "create_dir",
-        "remove_file",
-        "remove_dir",
-        "rename(",
-        "set_permissions",
-        "RegSetValue",
-    ];
-    for token in forbidden {
+    fs::read_to_string(manifest.join("src").join("discovery").join(module))
+        .unwrap_or_else(|error| panic!("discovery module {module} is readable: {error}"))
+}
+
+fn assert_discovery_module_has_no_forbidden_tokens(module: &str) {
+    let source = discovery_module_source(module);
+    for token in FORBIDDEN_DISCOVERY_TOKENS {
         assert!(
             !source.contains(token),
-            "manual discovery module contains forbidden token {token}"
+            "discovery module {module} contains forbidden token {token}"
         );
     }
+}
 
+#[test]
+fn manual_selection_module_has_no_launch_elevation_worker_or_write_calls() {
+    assert_discovery_module_has_no_forbidden_tokens("manual.rs");
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let library = fs::read_to_string(manifest.join("src").join("lib.rs"))
         .expect("the library entry point is readable");
     assert!(
@@ -1690,4 +1699,13 @@ fn manual_selection_module_has_no_launch_elevation_worker_or_write_calls() {
         )
     );
     assert!(library.contains("pick_game_executable,"));
+}
+
+#[test]
+fn launcher_discovery_modules_have_no_launch_elevation_worker_or_write_calls() {
+    for module in [
+        "mod.rs", "steam.rs", "epic.rs", "gog.rs", "xbox.rs", "vdf.rs",
+    ] {
+        assert_discovery_module_has_no_forbidden_tokens(module);
+    }
 }
