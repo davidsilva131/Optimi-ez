@@ -458,4 +458,5 @@ fn same_review_context(fresh: &Preview, reviewed: &Preview) -> bool {
         && fresh.windows_version == reviewed.windows_version
         && fresh.interactive_identity == reviewed.interactive_identity
         && fresh.active_power_plan == reviewed.active_power_plan
+        && fresh.warnings == reviewed.warnings
 }

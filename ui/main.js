@@ -58,6 +58,7 @@
     catalogVersion: document.getElementById("catalog-version"),
     platformBadge: document.getElementById("platform-badge"),
     status: document.getElementById("status"),
+    previewWarnings: document.getElementById("preview-warnings"),
     profileSelector: document.getElementById("profile-selector"),
     profileEvidence: document.getElementById("profile-evidence"),
     actionList: document.getElementById("action-list"),
@@ -1464,12 +1465,24 @@
         });
   }
 
+  function renderPreviewWarnings(warnings) {
+    elements.previewWarnings.replaceChildren(
+      ...(warnings || []).map((warning) => {
+        const item = document.createElement("p");
+        item.className = "preview-warning";
+        item.textContent = t("warning." + warning);
+        return item;
+      })
+    );
+  }
+
   function renderPreview() {
     const preview = state.preview;
     state.actionButtons = [];
     elements.platformBadge.className = "badge";
     elements.platformBadge.textContent = "";
     elements.actionList.replaceChildren();
+    elements.previewWarnings.replaceChildren();
     elements.windowsVersion.textContent = "";
     elements.identity.textContent = "";
     elements.powerPlan.textContent = "";
@@ -1487,6 +1500,7 @@
     elements.catalogVersion.textContent = preview.catalog_version;
     elements.platformBadge.textContent = t("platform." + preview.platform);
     elements.platformBadge.classList.add(platformClasses[preview.platform]);
+    renderPreviewWarnings(preview.warnings);
     preview.actions.forEach((action) => elements.actionList.append(renderAction(action)));
     renderApplyAvailability();
     renderCatalog();

@@ -99,6 +99,10 @@ impl SystemAdapter for FakeAdapter {
         Ok(identity())
     }
 
+    fn elevated_identity(&self) -> Result<WindowsIdentity, ReadFailure> {
+        Ok(identity())
+    }
+
     fn service_state(&self, service: &str) -> Result<ServiceState, ReadFailure> {
         let inner = lock(&self.inner);
         if let Some(failure) = inner.service_failures.get(service) {

@@ -104,6 +104,10 @@ impl SystemAdapter for FakeAdapter {
         Ok(identity())
     }
 
+    fn elevated_identity(&self) -> Result<WindowsIdentity, ReadFailure> {
+        Ok(identity())
+    }
+
     fn service_state(&self, service: &str) -> Result<ServiceState, ReadFailure> {
         let inner = lock(&self.inner);
         if let Some(failure) = inner.service_failures.get(service) {
@@ -366,6 +370,7 @@ fn legacy_record(
         action_id: action(action_id),
         windows_version: windows_version(),
         interactive_identity: identity(),
+        elevated_identity: None,
         state: TransactionState::Verified,
         operation: JournalOperation::Service {
             service: service.to_owned(),
@@ -392,6 +397,7 @@ fn legacy_registry_record(
         action_id: action(action_id),
         windows_version: windows_version(),
         interactive_identity: identity(),
+        elevated_identity: None,
         state: TransactionState::Verified,
         operation: JournalOperation::Registry {
             setting: RegistrySettingId::ProvisionalDwordFixture,

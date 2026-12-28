@@ -76,6 +76,7 @@ pub fn preview(id: &str) -> Preview {
             disposition: optimi_domain::model::Disposition::Applicable,
             reason: optimi_domain::model::DispositionReason::TargetDiffers,
         }],
+        warnings: Vec::new(),
     }
 }
 

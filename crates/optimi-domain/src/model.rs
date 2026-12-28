@@ -172,6 +172,12 @@ impl<T> Observation<T> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum PreviewWarning {
+    AntiCheatInstalledStopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PlatformSupport {
     Supported,
     Unsupported,
@@ -253,6 +259,8 @@ pub struct Preview {
     pub interactive_identity: Observation<WindowsIdentity>,
     pub active_power_plan: Observation<ActivePowerPlan>,
     pub actions: Vec<ActionPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<PreviewWarning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

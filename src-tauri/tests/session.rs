@@ -108,6 +108,13 @@ impl SystemAdapter for FakeAdapter {
         })
     }
 
+    fn elevated_identity(&self) -> Result<WindowsIdentity, ReadFailure> {
+        Ok(WindowsIdentity {
+            account: "administrator".to_owned(),
+            domain: Some("TEST".to_owned()),
+        })
+    }
+
     fn service_state(&self, service: &str) -> Result<ServiceState, ReadFailure> {
         match service {
             "DiagTrack" => Ok(Self::running()),
@@ -844,6 +851,7 @@ fn managed_record(transaction_id: &str) -> JournalRecord {
             account: "player".to_owned(),
             domain: Some("TEST".to_owned()),
         },
+        elevated_identity: None,
         state: TransactionState::Verified,
         operation: JournalOperation::Service {
             service: "DiagTrack".to_owned(),

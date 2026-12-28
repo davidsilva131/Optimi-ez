@@ -12,9 +12,10 @@ use crate::journal::{
     TransactionState,
 };
 use crate::model::{
-    ActionPreview, Disposition, DispositionReason, Gate, Observation, Operation, OperationSnapshot,
-    PlatformSupport, Precondition, Preview, PrinterPresence, ReadFailure, ServiceRunState,
-    ServiceSnapshot, ServiceStartType, ServiceState, VerifiedChange, WindowsVersion, WriteFailure,
+    ActionPreview, AntiCheatState, Disposition, DispositionReason, Gate, Observation, Operation,
+    OperationSnapshot, PlatformSupport, Precondition, Preview, PreviewWarning, PrinterPresence,
+    ReadFailure, ServiceRunState, ServiceSnapshot, ServiceStartType, ServiceState, VerifiedChange,
+    WindowsVersion, WriteFailure,
 };
 use crate::profile_run::{
     ActionRunResult, ProfileActionRun, ProfileBlocker, ProfileRun, ProfileRunOrigin,
@@ -613,6 +614,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
             .into_iter()
             .map(|action| self.action_preview(action, platform))
             .collect();
+        let warnings = preview_warnings(self.adapter.anti_cheat_state());
         let preview = Preview {
             id: self.next_preview_id(),
             profile_id: profile_id.clone(),
@@ -628,6 +630,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 Err(failure) => Observation::unavailable(failure),
             },
             actions,
+            warnings,
         };
         let mut previews = lock(&self.previews);
         previews.retain(|issued| issued.preview.profile_id != preview.profile_id);
@@ -880,6 +883,14 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
                 preview_id: preview_id.to_string(),
             });
         }
+        let elevated_identity = match self.adapter.elevated_identity() {
+            Ok(identity) => identity,
+            Err(_) => {
+                return CommandOutcome::Refused(Refusal::PreviewStateUnavailable {
+                    preview_id: preview_id.to_string(),
+                });
+            }
+        };
         let prepared = match self.prepare_change(action_preview, &action, preview_id) {
             Ok(prepared) => prepared,
             Err(refusal) => return CommandOutcome::Refused(refusal),
@@ -892,6 +903,7 @@ impl<A: SystemAdapter, J: JournalStore> DomainService<A, J> {
             action_id: action.id.clone(),
             windows_version,
             interactive_identity,
+            elevated_identity: Some(elevated_identity),
             state: TransactionState::Applying,
             operation: prepared.journal_operation(),
         };
@@ -2841,6 +2853,15 @@ fn restore_preview_status(
             }
         }
         _ => RestoreAllItemStatus::NotRestorable,
+    }
+}
+
+fn preview_warnings(anti_cheat: Result<AntiCheatState, ReadFailure>) -> Vec<PreviewWarning> {
+    match anti_cheat {
+        Ok(state) if state.installed && !state.active => {
+            vec![PreviewWarning::AntiCheatInstalledStopped]
+        }
+        _ => Vec::new(),
     }
 }
 

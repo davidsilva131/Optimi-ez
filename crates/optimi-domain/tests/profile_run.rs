@@ -68,6 +68,10 @@ impl SystemAdapter for FakeAdapter {
         Ok(identity())
     }
 
+    fn elevated_identity(&self) -> Result<WindowsIdentity, ReadFailure> {
+        Ok(identity())
+    }
+
     fn service_state(&self, service: &str) -> Result<ServiceState, ReadFailure> {
         lock(&self.services)
             .get(service)
@@ -291,6 +295,7 @@ fn owned_record(
         action_id: action(action_id),
         windows_version: windows_version(),
         interactive_identity: identity(),
+        elevated_identity: None,
         state,
         operation: JournalOperation::Service {
             service: "DiagTrack".to_owned(),

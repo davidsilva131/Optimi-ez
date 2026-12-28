@@ -203,6 +203,10 @@ impl SystemAdapter for CatalogAdapter {
         Ok(lock(&self.state).identity.clone())
     }
 
+    fn elevated_identity(&self) -> Result<WindowsIdentity, ReadFailure> {
+        Ok(lock(&self.state).identity.clone())
+    }
+
     fn service_state(&self, service: &str) -> Result<ServiceState, ReadFailure> {
         lock(&self.state)
             .services

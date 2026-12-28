@@ -20,6 +20,13 @@ fn reads_real_windows_state_without_writing() {
         .expect("interactive identity must be readable");
     assert!(!identity.account.is_empty());
 
+    let anti_cheat = adapter.anti_cheat_state();
+    assert!(
+        anti_cheat.is_ok(),
+        "anti-cheat state must be readable without elevation, found {anti_cheat:?}"
+    );
+    println!("anti_cheat={anti_cheat:?}");
+
     let plan = adapter
         .active_power_plan()
         .expect("active power plan must be readable");

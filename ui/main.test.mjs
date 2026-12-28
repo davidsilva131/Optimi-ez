@@ -13,6 +13,7 @@ const elementIds = [
   "catalog-version",
   "platform-badge",
   "status",
+  "preview-warnings",
   "profile-selector",
   "profile-evidence",
   "action-list",
@@ -313,6 +314,7 @@ function previewFixture(overrides = {}) {
     interactive_identity: { state: "observed", value: { account: "david", domain: null } },
     active_power_plan: { state: "unavailable", failure: { kind: "access_denied" } },
     actions: [applicableActionFixture()],
+    warnings: [],
     ...overrides
   };
 }
@@ -420,6 +422,35 @@ const readyPreview = () =>
     preview_profile: completed(previewFixture()),
     recovery_status: completed(recoveryStatus())
   });
+
+test("a stopped installed anti-cheat warning is shown in both languages", async () => {
+  const harness = await createHarness({
+    catalog_overview: overviewFixture(),
+    preview_profile: completed(
+      previewFixture({ warnings: ["anti_cheat_installed_stopped"] })
+    ),
+    recovery_status: completed(recoveryStatus({ writesPermitted: true }))
+  });
+  const warnings = harness.elements.get("preview-warnings");
+  assert.equal(warnings.children.length, 1);
+  assert.equal(warnings.children[0].className, "preview-warning");
+  assert.equal(
+    warnings.children[0].textContent,
+    "Vanguard, Easy Anti-Cheat, or BattlEye is installed but not running. The change is allowed; review any game that uses it."
+  );
+  assert.equal(harness.elements.get("apply").disabled, false);
+
+  harness.switchLanguage("es");
+  assert.equal(
+    warnings.children[0].textContent,
+    "Vanguard, Easy Anti-Cheat o BattlEye está instalado pero no se está ejecutando. El cambio está permitido; revisa cualquier juego que lo use."
+  );
+});
+
+test("a preview without warnings shows no warning banner", async () => {
+  const harness = await readyPreview();
+  assert.equal(harness.elements.get("preview-warnings").children.length, 0);
+});
 
 test("apply stays disabled when writes are not permitted", async () => {
   const harness = await readyPreview();

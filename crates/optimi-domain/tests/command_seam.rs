@@ -19,7 +19,7 @@ use optimi_domain::journal::{
 use optimi_domain::model::{
     ActivePowerPlan, AntiCheatState, Disposition, DispositionReason, Evidence, Gate,
     MeasurementStatus, Observation, Operation, OperationSnapshot, PlatformSupport, Precondition,
-    Preview, PrinterPresence, ReadFailure, Risk, ServiceRunState, ServiceSnapshot,
+    Preview, PreviewWarning, PrinterPresence, ReadFailure, Risk, ServiceRunState, ServiceSnapshot,
     ServiceStartType, ServiceState, VerifiedChange, WindowsIdentity, WindowsProductType,
     WindowsVersion, WriteFailure,
 };
@@ -69,6 +69,7 @@ enum RegistryWrite {
 struct FakeInner {
     version: Result<WindowsVersion, ReadFailure>,
     identity: Result<WindowsIdentity, ReadFailure>,
+    elevated_identity: Result<WindowsIdentity, ReadFailure>,
     power_plan: Result<ActivePowerPlan, ReadFailure>,
     services: HashMap<String, Result<ServiceState, ReadFailure>>,
     registry: HashMap<RegistrySettingId, Result<RegistrySnapshot, ReadFailure>>,
@@ -105,6 +106,10 @@ impl FakeSystemAdapter {
                 }),
                 identity: Ok(WindowsIdentity {
                     account: "player".to_owned(),
+                    domain: Some("TEST".to_owned()),
+                }),
+                elevated_identity: Ok(WindowsIdentity {
+                    account: "administrator".to_owned(),
                     domain: Some("TEST".to_owned()),
                 }),
                 power_plan: Ok(ActivePowerPlan {
@@ -158,6 +163,11 @@ impl FakeSystemAdapter {
 
     fn with_identity_failure(self, failure: ReadFailure) -> Self {
         lock(&self.inner).identity = Err(failure);
+        self
+    }
+
+    fn with_elevated_identity_failure(self, failure: ReadFailure) -> Self {
+        lock(&self.inner).elevated_identity = Err(failure);
         self
     }
 
@@ -234,6 +244,10 @@ impl FakeSystemAdapter {
         lock(&self.inner).identity = Ok(identity);
     }
 
+    fn set_elevated_identity(&self, identity: WindowsIdentity) {
+        lock(&self.inner).elevated_identity = Ok(identity);
+    }
+
     fn set_anti_cheat(&self, state: AntiCheatState) {
         lock(&self.inner).anti_cheat = Ok(state);
     }
@@ -280,6 +294,10 @@ impl SystemAdapter for FakeSystemAdapter {
 
     fn interactive_identity(&self) -> Result<WindowsIdentity, ReadFailure> {
         lock(&self.inner).identity.clone()
+    }
+
+    fn elevated_identity(&self) -> Result<WindowsIdentity, ReadFailure> {
+        lock(&self.inner).elevated_identity.clone()
     }
 
     fn service_state(&self, service: &str) -> Result<ServiceState, ReadFailure> {
@@ -591,6 +609,7 @@ fn journaled_service_transaction(
             account: "player".to_owned(),
             domain: Some("TEST".to_owned()),
         },
+        elevated_identity: None,
         state,
         operation: JournalOperation::Service {
             service: service.to_owned(),
@@ -627,6 +646,7 @@ fn journaled_registry_transaction(
             account: "player".to_owned(),
             domain: Some("TEST".to_owned()),
         },
+        elevated_identity: None,
         state,
         operation: JournalOperation::Registry {
             setting,
@@ -851,6 +871,37 @@ fn preview_reports_observed_service_state() {
         &preview.active_power_plan,
         Observation::Observed { value } if value.name.as_deref() == Some("Balanced")
     ));
+    assert!(preview.warnings.is_empty());
+}
+
+#[test]
+fn preview_warns_when_an_anti_cheat_component_is_installed_but_stopped() {
+    let adapter = ready_adapter().with_anti_cheat(AntiCheatState {
+        active: false,
+        installed: true,
+    });
+    let domain = fixture_domain(adapter, MemoryJournal::new());
+
+    let preview = completed_preview(domain.preview(&profile()));
+
+    assert_eq!(
+        preview.warnings,
+        vec![PreviewWarning::AntiCheatInstalledStopped]
+    );
+    assert_eq!(preview.actions[0].disposition, Disposition::Applicable);
+}
+
+#[test]
+fn preview_omits_the_stopped_warning_when_anti_cheat_is_active() {
+    let adapter = ready_adapter().with_anti_cheat(AntiCheatState {
+        active: true,
+        installed: true,
+    });
+    let domain = fixture_domain(adapter, MemoryJournal::new());
+
+    let preview = completed_preview(domain.preview(&profile()));
+
+    assert!(preview.warnings.is_empty());
 }
 
 #[test]
@@ -1041,7 +1092,62 @@ fn apply_journals_the_exact_snapshot_before_writing() {
     assert_eq!(recorded_service_target(record), target_state());
     assert_eq!(record.windows_version.build, 22631);
     assert_eq!(record.interactive_identity.account, "player");
+    assert_eq!(
+        record.elevated_identity,
+        Some(WindowsIdentity {
+            account: "administrator".to_owned(),
+            domain: Some("TEST".to_owned()),
+        })
+    );
     assert_eq!(record.state, TransactionState::Verified);
+}
+
+#[test]
+fn apply_records_interactive_and_elevated_identities_separately() {
+    let adapter = ready_adapter();
+    adapter.set_identity(WindowsIdentity {
+        account: "player".to_owned(),
+        domain: Some("TEST".to_owned()),
+    });
+    adapter.set_elevated_identity(WindowsIdentity {
+        account: "elevated-admin".to_owned(),
+        domain: Some("TEST".to_owned()),
+    });
+    let (domain, journal) = recording_domain(adapter);
+
+    let preview = completed_preview(domain.preview(&profile()));
+    completed_change(domain.apply(&preview.id, &consent(&preview)));
+
+    let record = &journal.snapshot()[0];
+    assert_eq!(record.interactive_identity.account, "player");
+    assert_eq!(
+        record.elevated_identity,
+        Some(WindowsIdentity {
+            account: "elevated-admin".to_owned(),
+            domain: Some("TEST".to_owned()),
+        })
+    );
+    assert_ne!(
+        record.elevated_identity.as_ref(),
+        Some(&record.interactive_identity)
+    );
+}
+
+#[test]
+fn apply_fails_closed_when_the_elevated_identity_cannot_be_read() {
+    let adapter = ready_adapter().with_elevated_identity_failure(ReadFailure::AccessDenied);
+    let (domain, _journal) = recording_domain(adapter.clone());
+
+    let preview = completed_preview(domain.preview(&profile()));
+    let outcome = domain.apply(&preview.id, &consent(&preview));
+
+    assert_eq!(
+        outcome,
+        CommandOutcome::Refused(Refusal::PreviewStateUnavailable {
+            preview_id: preview.id.to_string(),
+        })
+    );
+    assert_eq!(adapter.write_count(), 0);
 }
 
 #[test]
