@@ -831,14 +831,18 @@ function Get-ArtifactIdentity {
 }
 
 function Wait-ForGuestPath {
-    param([string]$GuestPath, [int]$TimeoutSeconds, $ProcessToWatch)
+    param([string]$GuestPath, [int]$TimeoutSeconds, $ProcessToWatch, [int]$HostTimeoutMilliseconds = 0)
     $deadline = [System.DateTimeOffset]::UtcNow.AddSeconds($TimeoutSeconds)
     while ([System.DateTimeOffset]::UtcNow -lt $deadline) {
         if ($null -ne $ProcessToWatch -and $ProcessToWatch.HasExited) {
             return $false
         }
         $statArguments = @('guestcontrol', $script:VmName, 'stat') + (Get-GuestAuthArguments) + @($GuestPath)
-        $statResult = Invoke-VBox -Arguments $statArguments
+        if ($HostTimeoutMilliseconds -gt 0) {
+            $statResult = Invoke-VBoxBounded -Arguments $statArguments -TimeoutMilliseconds $HostTimeoutMilliseconds
+        } else {
+            $statResult = Invoke-VBox -Arguments $statArguments
+        }
         if ($statResult.ExitCode -eq 0) {
             return $true
         }
@@ -1681,7 +1685,15 @@ exit $process.ExitCode
 
         $triggerRun = Start-VBoxBackground -Arguments $triggerGuestArguments -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
         $triggerProcess = $triggerRun.Process
-        $elevatedMarkerSeen = Wait-ForGuestPath -GuestPath $guestElevatedMarkerPath -TimeoutSeconds 60 -ProcessToWatch $triggerProcess
+        $elevatedMarkerSeen = $false
+        try {
+            $elevatedMarkerSeen = Wait-ForGuestPath -GuestPath $guestElevatedMarkerPath -TimeoutSeconds 60 -ProcessToWatch $triggerProcess -HostTimeoutMilliseconds 40000
+        } catch {
+            $triggerStopResult = Stop-VBoxBackgroundForRecord -Run $triggerRun -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
+            Set-ElevatedTriggerResult -Result $triggerStopResult
+            Write-RunRecord
+            throw
+        }
         $script:Record.test.elevated.trigger_marker_seen = $elevatedMarkerSeen
         Write-RunRecord
         if (-not $elevatedMarkerSeen) {
