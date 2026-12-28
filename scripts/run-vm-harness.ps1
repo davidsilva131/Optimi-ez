@@ -225,6 +225,63 @@ function Invoke-VBoxChecked {
     $result.Output
 }
 
+function Invoke-VBoxBounded {
+    param([string[]]$Arguments, [int]$TimeoutMilliseconds = 30000)
+    $allArguments = @('--nologo') + $Arguments
+    $argumentLine = [string]::Join(' ', @($allArguments | ForEach-Object { ConvertTo-ProcessArgument $_ }))
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $script:VBoxManage
+    $startInfo.Arguments = $argumentLine
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    $null = $process.Start()
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit($TimeoutMilliseconds)) {
+        try { $process.Kill() } catch { }
+        $null = $process.WaitForExit(5000)
+        $partialOutput = ''
+        try {
+            if ($stdoutTask.Wait(1000)) {
+                $partialOutput = $stdoutTask.Result
+            }
+        } catch { }
+        try {
+            if ($stderrTask.Wait(1000)) {
+                $stderrText = $stderrTask.Result
+                if (-not [string]::IsNullOrEmpty($stderrText)) {
+                    if (-not [string]::IsNullOrEmpty($partialOutput)) {
+                        $partialOutput += [System.Environment]::NewLine
+                    }
+                    $partialOutput += $stderrText
+                }
+            }
+        } catch { }
+        throw "VBoxManage command timed out after $TimeoutMilliseconds ms: $($Arguments -join ' '). Output: $partialOutput"
+    }
+    $process.WaitForExit()
+    $stdout = ''
+    $stderr = ''
+    try { $stdout = $stdoutTask.Result } catch { }
+    try { $stderr = $stderrTask.Result } catch { }
+    $output = $stdout
+    if (-not [string]::IsNullOrEmpty($stderr)) {
+        if (-not [string]::IsNullOrEmpty($output)) {
+            $output += [System.Environment]::NewLine
+        }
+        $output += $stderr
+    }
+    [pscustomobject]@{
+        ExitCode = $process.ExitCode
+        Output = $output
+        Arguments = $allArguments
+    }
+}
+
 function ConvertFrom-VBoxValue {
     param([string]$Value)
     $valueText = $Value.Trim()
@@ -577,7 +634,7 @@ function Wait-ForGuestReady {
 }
 
 function Invoke-GuestProcess {
-    param([string]$Executable, [string[]]$Arguments = @(), [int]$TimeoutMilliseconds = 120000, [switch]$AllowFailure)
+    param([string]$Executable, [string[]]$Arguments = @(), [int]$TimeoutMilliseconds = 120000, [int]$HostTimeoutMilliseconds = 0, [switch]$AllowFailure)
     $guestArguments = @(
         'guestcontrol', $script:VmName, 'run',
         "--exe=$Executable",
@@ -590,7 +647,11 @@ function Invoke-GuestProcess {
     }
     $guestArguments += '--'
     $guestArguments += $Arguments
-    $result = Invoke-VBox -Arguments $guestArguments
+    if ($HostTimeoutMilliseconds -gt 0) {
+        $result = Invoke-VBoxBounded -Arguments $guestArguments -TimeoutMilliseconds $HostTimeoutMilliseconds
+    } else {
+        $result = Invoke-VBox -Arguments $guestArguments
+    }
     if (-not $AllowFailure -and $result.ExitCode -ne 0) {
         throw "Guest command exited with code $($result.ExitCode): $($result.Output)"
     }
@@ -670,14 +731,47 @@ function Stop-VBoxBackground {
     $null = $Run.Process.WaitForExit($TimeoutMilliseconds)
     $stdout = ''
     $stderr = ''
-    try { $stdout = $Run.StdoutTask.Result } catch { }
-    try { $stderr = $Run.StderrTask.Result } catch { }
+    try {
+        if ($Run.StdoutTask.Wait(1000)) { $stdout = $Run.StdoutTask.Result }
+    } catch { }
+    try {
+        if ($Run.StderrTask.Wait(1000)) { $stderr = $Run.StderrTask.Result }
+    } catch { }
     [System.IO.File]::WriteAllText($Run.StdoutPath, $stdout, $script:Utf8NoBom)
     [System.IO.File]::WriteAllText($Run.StderrPath, $stderr, $script:Utf8NoBom)
     if ($Run.Process.HasExited) {
         return $Run.Process.ExitCode
     }
     return $null
+}
+
+function Stop-VBoxBackgroundForRecord {
+    param($Run, [string]$StdoutPath, [string]$StderrPath)
+    $exitCode = Stop-VBoxBackground -Run $Run
+    $stdout = Get-TextFileOrEmpty -Path $StdoutPath
+    $stderr = Get-TextFileOrEmpty -Path $StderrPath
+    $output = $stdout
+    if (-not [string]::IsNullOrEmpty($stderr)) {
+        if (-not [string]::IsNullOrEmpty($output)) {
+            $output += [System.Environment]::NewLine
+        }
+        $output += $stderr
+    }
+    [pscustomobject]@{
+        ExitCode = $exitCode
+        Stdout = $stdout
+        Stderr = $stderr
+        Output = $output
+    }
+}
+
+function Set-ElevatedTriggerResult {
+    param($Result)
+    $script:Record.test.elevated.trigger_exit_code = $Result.ExitCode
+    $script:Record.test.elevated.trigger_stdout = $Result.Stdout
+    $script:Record.test.elevated.trigger_stderr = $Result.Stderr
+    $script:Record.test.guestcontrol_exit_code = $Result.ExitCode
+    $script:Record.test.guestcontrol_output = $Result.Output
 }
 
 function Invoke-CargoWithEnvironment {
@@ -759,16 +853,35 @@ function Wait-ForGuestConsent {
     $lastProbe = 'not attempted'
     while ([System.DateTimeOffset]::UtcNow -lt $deadline) {
         if ($null -ne $ProcessToWatch -and $ProcessToWatch.HasExited) {
-            return [pscustomobject]@{ Seen = $false; TriggerExited = $true; LastProbe = $lastProbe }
+            return [pscustomobject]@{ Seen = $false; TriggerExited = $true; BindingFailed = $false; Pid = $null; StartTimeUtc = $null; LaunchStartUtc = $null; LastProbe = $lastProbe }
         }
-        $probe = Invoke-GuestProcess -Executable 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $GuestScriptPath, '-Mode', 'poll-consent') -TimeoutMilliseconds 30000 -AllowFailure
+        $probe = Invoke-GuestProcess -Executable 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $GuestScriptPath, '-Mode', 'poll-consent') -TimeoutMilliseconds 30000 -HostTimeoutMilliseconds 40000 -AllowFailure
         $lastProbe = "exit=$($probe.ExitCode) output=$($probe.Output)"
-        if ($probe.Output -match 'consent-present') {
-            return [pscustomobject]@{ Seen = $true; TriggerExited = $false; LastProbe = $lastProbe }
+        if ($probe.Output -match 'consent-(ambiguous|unrelated|unverifiable|present|launch-unreadable)') {
+            return [pscustomobject]@{ Seen = $false; TriggerExited = $false; BindingFailed = $true; Pid = $null; StartTimeUtc = $null; LaunchStartUtc = $null; LastProbe = $lastProbe }
+        }
+        $boundMatch = [System.Text.RegularExpressions.Regex]::Match($probe.Output, 'consent-bound\s+pid=(?<pid>\d+)\s+start_utc=(?<start>\S+)\s+launch_start_utc=(?<launch>\S+)')
+        if ($probe.ExitCode -eq 0 -and $boundMatch.Success) {
+            $startValid = $false
+            $launchValid = $false
+            $startUtc = [System.DateTimeOffset]::MinValue
+            $launchUtc = [System.DateTimeOffset]::MinValue
+            try {
+                $startUtc = [System.DateTimeOffset]::Parse($boundMatch.Groups['start'].Value, [System.Globalization.CultureInfo]::InvariantCulture)
+                $startValid = $true
+            } catch { }
+            try {
+                $launchUtc = [System.DateTimeOffset]::Parse($boundMatch.Groups['launch'].Value, [System.Globalization.CultureInfo]::InvariantCulture)
+                $launchValid = $true
+            } catch { }
+            if ($startValid -and $launchValid -and $startUtc.UtcDateTime -gt $launchUtc.UtcDateTime) {
+                return [pscustomobject]@{ Seen = $true; TriggerExited = $false; BindingFailed = $false; Pid = [int]$boundMatch.Groups['pid'].Value; StartTimeUtc = $boundMatch.Groups['start'].Value; LaunchStartUtc = $boundMatch.Groups['launch'].Value; LastProbe = $lastProbe }
+            }
+            return [pscustomobject]@{ Seen = $false; TriggerExited = $false; BindingFailed = $true; Pid = $null; StartTimeUtc = $null; LaunchStartUtc = $null; LastProbe = $lastProbe }
         }
         Start-Sleep -Milliseconds 1000
     }
-    return [pscustomobject]@{ Seen = $false; TriggerExited = $false; LastProbe = $lastProbe }
+    return [pscustomobject]@{ Seen = $false; TriggerExited = $false; BindingFailed = $false; Pid = $null; StartTimeUtc = $null; LaunchStartUtc = $null; LastProbe = $lastProbe }
 }
 
 $startedAt = [System.DateTimeOffset]::UtcNow
@@ -1387,18 +1500,108 @@ try {
         $triggerScriptText = @'
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('trigger', 'poll-consent')]
+    [ValidateSet('trigger', 'consent-baseline', 'poll-consent', 'verify-consent')]
     [string]$Mode,
     [string]$Launcher = '',
-    [string]$WorkDirectory = ''
+    [string]$WorkDirectory = '',
+    [int]$ExpectedPid = 0,
+    [string]$ExpectedStartTime = ''
 )
 $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($WorkDirectory)) { $WorkDirectory = $PSScriptRoot }
-if ($Mode -eq 'poll-consent') {
-    if (@(Get-Process -Name 'consent' -ErrorAction SilentlyContinue).Count -gt 0) {
-        Write-Output 'consent-present'
-    } else {
+if ($Mode -eq 'consent-baseline') {
+    $consentProcesses = @(Get-Process -Name 'consent' -ErrorAction SilentlyContinue)
+    if ($consentProcesses.Count -eq 0) {
         Write-Output 'consent-absent'
+        exit 0
+    }
+    $details = @($consentProcesses | ForEach-Object {
+        $processStart = 'unknown'
+        try {
+            $processStart = $_.StartTime.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+        } catch { }
+        "pid=$($_.Id) start_utc=$processStart"
+    })
+    Write-Output ('consent-present ' + ($details -join ';'))
+    exit 0
+}
+if ($Mode -eq 'poll-consent') {
+    $launchStartPath = Join-Path $WorkDirectory 'elevated-write-trigger.launch-start'
+    if (-not (Test-Path -LiteralPath $launchStartPath -PathType Leaf)) {
+        Write-Output 'launch-pending'
+        exit 0
+    }
+    $launchStartText = [System.IO.File]::ReadAllText($launchStartPath, [System.Text.Encoding]::UTF8).Trim()
+    try {
+        $launchStartedAt = [System.DateTimeOffset]::Parse($launchStartText, [System.Globalization.CultureInfo]::InvariantCulture)
+    } catch {
+        Write-Output 'consent-launch-unreadable'
+        exit 0
+    }
+    $consentProcesses = @(Get-Process -Name 'consent' -ErrorAction SilentlyContinue)
+    if ($consentProcesses.Count -eq 0) {
+        Write-Output 'consent-absent'
+        exit 0
+    }
+    if ($consentProcesses.Count -gt 1) {
+        Write-Output "consent-ambiguous count=$($consentProcesses.Count)"
+        exit 0
+    }
+    $consentProcess = $consentProcesses[0]
+    $consentStartText = $null
+    try {
+        $consentStartText = $consentProcess.StartTime.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+    } catch {
+        Write-Output "consent-unverifiable pid=$($consentProcess.Id)"
+        exit 0
+    }
+    try {
+        $consentStartedAt = [System.DateTimeOffset]::Parse($consentStartText, [System.Globalization.CultureInfo]::InvariantCulture)
+    } catch {
+        Write-Output "consent-unverifiable pid=$($consentProcess.Id)"
+        exit 0
+    }
+    if ($consentStartedAt.UtcDateTime -le $launchStartedAt.UtcDateTime) {
+        Write-Output "consent-unrelated pid=$($consentProcess.Id) start_utc=$consentStartText launch_start_utc=$launchStartText"
+        exit 0
+    }
+    Write-Output "consent-bound pid=$($consentProcess.Id) start_utc=$consentStartText launch_start_utc=$launchStartText"
+    exit 0
+}
+if ($Mode -eq 'verify-consent') {
+    if ($ExpectedPid -le 0 -or [string]::IsNullOrWhiteSpace($ExpectedStartTime)) {
+        Write-Output 'consent-verify-invalid'
+        exit 0
+    }
+    $expectedStartValue = $null
+    try {
+        $expectedStartValue = [System.DateTimeOffset]::Parse($ExpectedStartTime, [System.Globalization.CultureInfo]::InvariantCulture)
+    } catch {
+        Write-Output 'consent-verify-invalid'
+        exit 0
+    }
+    $consentProcesses = @(Get-Process -Name 'consent' -ErrorAction SilentlyContinue)
+    if ($consentProcesses.Count -eq 0) {
+        Write-Output 'consent-missing'
+        exit 0
+    }
+    if ($consentProcesses.Count -ne 1) {
+        Write-Output "consent-count-mismatch count=$($consentProcesses.Count)"
+        exit 0
+    }
+    $consentProcess = $consentProcesses[0]
+    $consentStartText = $null
+    try {
+        $consentStartText = $consentProcess.StartTime.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+        $consentStartedAt = [System.DateTimeOffset]::Parse($consentStartText, [System.Globalization.CultureInfo]::InvariantCulture)
+    } catch {
+        Write-Output "consent-unverifiable pid=$($consentProcess.Id)"
+        exit 0
+    }
+    if ($consentProcess.Id -eq $ExpectedPid -and $consentStartedAt.UtcDateTime.Equals($expectedStartValue.UtcDateTime)) {
+        Write-Output "consent-verified pid=$($consentProcess.Id) start_utc=$consentStartText"
+    } else {
+        Write-Output "consent-mismatch pid=$($consentProcess.Id) start_utc=$consentStartText"
     }
     exit 0
 }
@@ -1406,6 +1609,8 @@ if ([string]::IsNullOrWhiteSpace($Launcher)) { throw 'Launcher is required.' }
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $marker = Join-Path $WorkDirectory 'elevated-write-trigger.marker'
 [System.IO.File]::WriteAllText($marker, (Get-Date).ToUniversalTime().ToString('o'), $utf8)
+$launchStart = Join-Path $WorkDirectory 'elevated-write-trigger.launch-start'
+[System.IO.File]::WriteAllText($launchStart, [System.DateTimeOffset]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture), $utf8)
 Write-Output 'elevated-write-trigger: requesting UAC approval'
 $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList @('/d', '/v:off', '/c', ('"' + $Launcher + '"')) -Verb RunAs -PassThru -Wait
 if ($null -eq $process) {
@@ -1444,7 +1649,15 @@ exit $process.ExitCode
             launcher = $guestWrapperPath
             trigger = $guestTriggerPath
             trigger_marker_seen = $false
+            consent_baseline_absent = $false
+            consent_baseline_probe = $null
             consent_process_seen = $false
+            consent_pid = $null
+            consent_start_time_utc = $null
+            launch_started_at_utc = $null
+            consent_seen_after_launch = $false
+            consent_reverified_before_approval = $false
+            consent_verification_probe = $null
             uac_prompt_screenshot = $null
             uac_approve_key = $false
             trigger_exit_code = $null
@@ -1454,45 +1667,72 @@ exit $process.ExitCode
         }
         Write-RunRecord
 
+        $baselineProbeArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guestTriggerPath, '-Mode', 'consent-baseline')
+        $baselineProbe = Invoke-GuestProcess -Executable $script:Record.test.command.executable -Arguments $baselineProbeArguments -TimeoutMilliseconds 30000 -HostTimeoutMilliseconds 40000 -AllowFailure
+        $baselineProbeText = $baselineProbe.Output.Trim()
+        $script:Record.test.elevated.consent_baseline_probe = $baselineProbeText
+        $baselineAbsent = ($baselineProbe.ExitCode -eq 0) -and ($baselineProbeText -match '(?m)^consent-absent\s*$')
+        if (-not $baselineAbsent) {
+            Write-RunRecord
+            throw "Refusing to approve UAC: consent.exe was not confirmed absent before launching the elevated windows_write trigger (probe exit=$($baselineProbe.ExitCode)): $baselineProbeText"
+        }
+        $script:Record.test.elevated.consent_baseline_absent = $true
+        Write-RunRecord
+
         $triggerRun = Start-VBoxBackground -Arguments $triggerGuestArguments -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
         $triggerProcess = $triggerRun.Process
         $elevatedMarkerSeen = Wait-ForGuestPath -GuestPath $guestElevatedMarkerPath -TimeoutSeconds 60 -ProcessToWatch $triggerProcess
         $script:Record.test.elevated.trigger_marker_seen = $elevatedMarkerSeen
         Write-RunRecord
         if (-not $elevatedMarkerSeen) {
-            $triggerExitCode = Stop-VBoxBackground -Run $triggerRun
-            $triggerStdout = Get-TextFileOrEmpty -Path $hostTriggerStdoutPath
-            $triggerStderr = Get-TextFileOrEmpty -Path $hostTriggerStderrPath
-            $script:Record.test.elevated.trigger_exit_code = $triggerExitCode
-            $script:Record.test.elevated.trigger_stdout = $triggerStdout
-            $script:Record.test.elevated.trigger_stderr = $triggerStderr
-            $script:Record.test.guestcontrol_exit_code = $triggerExitCode
+            $triggerStopResult = Stop-VBoxBackgroundForRecord -Run $triggerRun -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
+            Set-ElevatedTriggerResult -Result $triggerStopResult
             Write-RunRecord
-            throw "Elevated windows_write trigger did not start in the guest (exit=$triggerExitCode). stdout: $triggerStdout stderr: $triggerStderr"
+            throw "Elevated windows_write trigger did not start in the guest (exit=$($triggerStopResult.ExitCode)). stdout: $($triggerStopResult.Stdout) stderr: $($triggerStopResult.Stderr)"
         }
 
-        $consentPoll = Wait-ForGuestConsent -GuestScriptPath $guestTriggerPath -TimeoutSeconds 90 -ProcessToWatch $triggerProcess
-        if (-not $consentPoll.Seen) {
-            $triggerExitCode = Stop-VBoxBackground -Run $triggerRun
-            $triggerStdout = Get-TextFileOrEmpty -Path $hostTriggerStdoutPath
-            $triggerStderr = Get-TextFileOrEmpty -Path $hostTriggerStderrPath
-            $script:Record.test.elevated.trigger_exit_code = $triggerExitCode
-            $script:Record.test.elevated.trigger_stdout = $triggerStdout
-            $script:Record.test.elevated.trigger_stderr = $triggerStderr
-            $script:Record.test.guestcontrol_exit_code = $triggerExitCode
+        $consentPoll = $null
+        try {
+            $consentPoll = Wait-ForGuestConsent -GuestScriptPath $guestTriggerPath -TimeoutSeconds 90 -ProcessToWatch $triggerProcess
+        } catch {
+            $triggerStopResult = Stop-VBoxBackgroundForRecord -Run $triggerRun -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
+            Set-ElevatedTriggerResult -Result $triggerStopResult
             Write-RunRecord
-            $reason = if ($consentPoll.TriggerExited) { 'the elevated trigger exited before consent.exe appeared' } else { 'consent.exe did not appear within 90 seconds' }
-            throw "Elevated windows_write launch failed: $reason (last probe: $($consentPoll.LastProbe)). stdout: $triggerStdout stderr: $triggerStderr"
+            throw
+        }
+        if (-not $consentPoll.Seen) {
+            $triggerStopResult = Stop-VBoxBackgroundForRecord -Run $triggerRun -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
+            Set-ElevatedTriggerResult -Result $triggerStopResult
+            if ($consentPoll.BindingFailed) {
+                $script:Record.test.elevated.consent_verification_probe = $consentPoll.LastProbe
+            }
+            Write-RunRecord
+            $reason = if ($consentPoll.TriggerExited) { 'the elevated trigger exited before consent.exe appeared' } elseif ($consentPoll.BindingFailed) { 'consent.exe could not be bound to this launch' } else { 'consent.exe did not appear within 90 seconds' }
+            throw "Elevated windows_write launch failed: $reason (last probe: $($consentPoll.LastProbe)). stdout: $($triggerStopResult.Stdout) stderr: $($triggerStopResult.Stderr)"
         }
         $script:Record.test.elevated.consent_process_seen = $true
+        $script:Record.test.elevated.consent_pid = $consentPoll.Pid
+        $script:Record.test.elevated.consent_start_time_utc = $consentPoll.StartTimeUtc
+        $script:Record.test.elevated.launch_started_at_utc = $consentPoll.LaunchStartUtc
+        $script:Record.test.elevated.consent_seen_after_launch = $true
         Write-RunRecord
 
         Start-Sleep -Seconds 2
         $screenshotArguments = @('controlvm', $script:VmName, 'screenshotpng', $hostUacScreenshotPath)
         $script:Record.commands.write_uac_prompt_screenshot = @('VBoxManage', '--nologo') + $screenshotArguments
-        $screenshotResult = Invoke-VBox -Arguments $screenshotArguments
+        $screenshotResult = $null
+        try {
+            $screenshotResult = Invoke-VBoxBounded -Arguments $screenshotArguments -TimeoutMilliseconds 30000
+        } catch {
+            $triggerStopResult = Stop-VBoxBackgroundForRecord -Run $triggerRun -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
+            Set-ElevatedTriggerResult -Result $triggerStopResult
+            Write-RunRecord
+            throw
+        }
         if ($screenshotResult.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $hostUacScreenshotPath -PathType Leaf)) {
-            $null = Stop-VBoxBackground -Run $triggerRun
+            $triggerStopResult = Stop-VBoxBackgroundForRecord -Run $triggerRun -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
+            Set-ElevatedTriggerResult -Result $triggerStopResult
+            Write-RunRecord
             throw "Failed to capture the UAC prompt screenshot before approving the elevated windows_write launch (exit=$($screenshotResult.ExitCode)): $($screenshotResult.Output)"
         }
         $screenshotItem = Get-Item -LiteralPath $hostUacScreenshotPath
@@ -1501,19 +1741,59 @@ exit $process.ExitCode
             sha256 = (Get-FileHash -LiteralPath $hostUacScreenshotPath -Algorithm SHA256).Hash.ToLowerInvariant()
             length = $screenshotItem.Length
         }
+
+        $verifyConsentArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guestTriggerPath, '-Mode', 'verify-consent', '-ExpectedPid', [string]$consentPoll.Pid, '-ExpectedStartTime', $consentPoll.StartTimeUtc)
+        $verifyConsentProbe = $null
+        try {
+            $verifyConsentProbe = Invoke-GuestProcess -Executable $script:Record.test.command.executable -Arguments $verifyConsentArguments -TimeoutMilliseconds 30000 -HostTimeoutMilliseconds 40000 -AllowFailure
+        } catch {
+            $triggerStopResult = Stop-VBoxBackgroundForRecord -Run $triggerRun -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
+            Set-ElevatedTriggerResult -Result $triggerStopResult
+            Write-RunRecord
+            throw
+        }
+        $verifyConsentOutput = $verifyConsentProbe.Output.Trim()
+        $script:Record.test.elevated.consent_verification_probe = $verifyConsentOutput
+        $verifiedMatch = [System.Text.RegularExpressions.Regex]::Match($verifyConsentProbe.Output, 'consent-verified\s+pid=(?<pid>\d+)\s+start_utc=(?<start>\S+)')
+        $verifiedConsentValid = $false
+        if ($verifyConsentProbe.ExitCode -eq 0 -and $verifiedMatch.Success) {
+            $verifiedPid = [int]$verifiedMatch.Groups['pid'].Value
+            $verifiedConsentValid = ($verifiedPid -eq $consentPoll.Pid) -and ($verifiedMatch.Groups['start'].Value -ceq $consentPoll.StartTimeUtc)
+        }
+        if (-not $verifiedConsentValid) {
+            $triggerStopResult = Stop-VBoxBackgroundForRecord -Run $triggerRun -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
+            Set-ElevatedTriggerResult -Result $triggerStopResult
+            Write-RunRecord
+            throw "Refusing to approve UAC: consent.exe PID $($consentPoll.Pid) was not re-verified immediately before approval (probe exit=$($verifyConsentProbe.ExitCode)): $verifyConsentOutput"
+        }
+        $script:Record.test.elevated.consent_reverified_before_approval = $true
+        Write-RunRecord
+
         $approveKeyArguments = @('controlvm', $script:VmName, 'keyboardputscancode', '38', '15', '95', 'b8')
         $script:Record.commands.write_uac_approve_key = @('VBoxManage', '--nologo') + $approveKeyArguments
-        $approveResult = Invoke-VBox -Arguments $approveKeyArguments
+        $approveResult = $null
+        try {
+            $approveResult = Invoke-VBoxBounded -Arguments $approveKeyArguments -TimeoutMilliseconds 30000
+        } catch {
+            $triggerStopResult = Stop-VBoxBackgroundForRecord -Run $triggerRun -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
+            Set-ElevatedTriggerResult -Result $triggerStopResult
+            Write-RunRecord
+            throw
+        }
         if ($approveResult.ExitCode -ne 0) {
-            $null = Stop-VBoxBackground -Run $triggerRun
+            $triggerStopResult = Stop-VBoxBackgroundForRecord -Run $triggerRun -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
+            Set-ElevatedTriggerResult -Result $triggerStopResult
+            Write-RunRecord
             throw "Failed to approve the UAC prompt for the elevated windows_write launch (exit=$($approveResult.ExitCode)): $($approveResult.Output)"
         }
         $script:Record.test.elevated.uac_approve_key = $true
         Write-RunRecord
 
         if (-not $triggerProcess.WaitForExit(900000)) {
-            $null = Stop-VBoxBackground -Run $triggerRun
-            throw 'Elevated windows_write phase timed out in the guest.'
+            $triggerStopResult = Stop-VBoxBackgroundForRecord -Run $triggerRun -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
+            Set-ElevatedTriggerResult -Result $triggerStopResult
+            Write-RunRecord
+            throw "Elevated windows_write phase timed out in the guest (stop exit=$($triggerStopResult.ExitCode)). stdout: $($triggerStopResult.Stdout) stderr: $($triggerStopResult.Stderr)"
         }
         $triggerProcess.WaitForExit()
         $triggerStdout = $triggerRun.StdoutTask.Result
