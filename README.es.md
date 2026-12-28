@@ -67,7 +67,7 @@ La interfaz usa el runner integrado de Node.js. Las dependencias npm solo se nec
 npm test
 ```
 
-El comando ejecuta `ui/main.test.mjs` con `node --test` y cubre 26 pruebas.
+El comando ejecuta `ui/main.test.mjs` con `node --test` y cubre 58 pruebas.
 
 El dominio y los adaptadores se prueban con Cargo:
 
@@ -77,7 +77,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-`cargo test` ejecuta 188 pruebas; 2 están ignoradas porque solo corren en la VM desechable. Las pruebas de escritura del dominio usan un adaptador falso en memoria. La prueba de escritura del adaptador real aplica y deshace DiagTrack, exige una shell elevada y no corre sin el cerrojo explícito:
+`cargo test` ejecuta 444 pruebas; 3 están ignoradas porque solo corren en la VM desechable. Las pruebas de escritura del dominio usan un adaptador falso en memoria. La prueba de escritura del adaptador real aplica y deshace DiagTrack, exige una shell elevada y no corre sin el cerrojo explícito:
 
 ```bash
 OPTIMI_VM_WRITE_TEST=1 cargo test -p optimi-windows --test windows_write -- --ignored

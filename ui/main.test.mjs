@@ -2298,6 +2298,82 @@ test("a library entry with an available profile previews only after its button i
   assert.equal(active[0].textContent, "CS2");
 });
 
+test("a library entry with an unreachable location shows no preview button or profile call", async () => {
+  const report = discoveryReportFixture([
+    {
+      launcher: "steam",
+      state: {
+        state: "complete",
+        entries: [
+          discoveryEntryFixture({
+            location: {
+              path: "C:/Games/Counter-Strike 2",
+              kind: { kind: "directory", executable: "cs2.exe" },
+              availability: "unreachable"
+            }
+          })
+        ]
+      }
+    },
+    { launcher: "epic", state: { state: "not_installed" } },
+    { launcher: "gog", state: { state: "not_installed" } },
+    { launcher: "xbox", state: { state: "not_installed" } }
+  ]);
+  const harness = await libraryHarness(report);
+  const startIndex = harness.calls.length;
+  const previewCallsForCs2 = () =>
+    harness.calls.filter(
+      (call) => call.command === "preview_profile" && call.args.profileId === "cs2"
+    );
+  harness.elements.get("library-scan").click();
+  await settle();
+  const results = harness.elements.get("library-results");
+  const hasText = (value) => findAll(results, (el) => el.textContent === value).length > 0;
+
+  assert.equal(
+    findAll(
+      results,
+      (el) => (el.className || "").split(" ").includes("library-entry")
+    ).length,
+    1
+  );
+  assert.ok(hasText("Counter-Strike 2"));
+  assert.ok(hasText("Recognized game: CS2"));
+  assert.ok(hasText("C:/Games/Counter-Strike 2 (Unreachable)"));
+  assert.ok(hasText("Steam (730)"));
+  assert.ok(hasText("Profile CS2 is available."));
+  assert.equal(
+    findAll(results, (el) => el.tagName === "button").length,
+    0,
+    "an unreachable location does not render a preview button"
+  );
+  assert.equal(
+    previewCallsForCs2().length,
+    0,
+    "an unreachable location never previews a profile"
+  );
+  assert.equal(
+    harness.calls
+      .slice(startIndex)
+      .filter((call) => call.command === "preview_profile").length,
+    0,
+    "scanning and rendering an unreachable entry never calls preview_profile"
+  );
+
+  harness.switchLanguage("es");
+
+  assert.ok(hasText("Counter-Strike 2"));
+  assert.ok(hasText("Juego reconocido: CS2"));
+  assert.ok(hasText("C:/Games/Counter-Strike 2 (Inaccesible)"));
+  assert.ok(hasText("El perfil CS2 está disponible."));
+  assert.equal(
+    findAll(results, (el) => el.tagName === "button").length,
+    0,
+    "an unreachable location does not render a preview button in Spanish"
+  );
+  assert.equal(previewCallsForCs2().length, 0);
+});
+
 test("a library scan and profile selection only invokes allowed read-only commands", async () => {
   const report = discoveryReportFixture([
     { launcher: "steam", state: { state: "complete", entries: [discoveryEntryFixture()] } },
