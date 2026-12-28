@@ -85,15 +85,15 @@ function Show-Usage {
         'Options:'
         '  -h, --help                     Show this help.'
         '  -Snapshot, --snapshot <name>   Snapshot to restore. Default: after-ac6.'
-        '  -Test, --test <name>            windows_read, windows_write or windows_ui. Default: windows_read.'
+        '  -Test, --test <name>            windows_read, windows_write, windows_registry or windows_ui. Default: windows_read.'
         '  -GuestUser, --guest-user <name> Guest account; auto-detected when omitted.'
         '  -DryRun, --dry-run              Print the plan without touching the VM or files.'
         '  -Force, --force                 Restore and start from the requested snapshot if the current snapshot differs.'
-        '  -AllowWrite, --allow-write      Allow writes only with host OPTIMI_VM_WRITE_TEST=1.'
+        '  -AllowWrite, --allow-write      Allow writes for windows_write or windows_registry only with host OPTIMI_VM_WRITE_TEST=1.'
         ''
         'The current snapshot name and UUID must match the requested snapshot unless -Force is supplied.'
         'The harness restores and verifies the selected snapshot before and after each run.'
-        'windows_write is destructive only with -AllowWrite and host OPTIMI_VM_WRITE_TEST=1; otherwise the guest variable is absent and the test refuses before writes.'
+        'windows_write and windows_registry are destructive only with -AllowWrite and host OPTIMI_VM_WRITE_TEST=1; otherwise the guest variable is absent and the test refuses before writes.'
         'windows_write also requires a high-integrity guest process.'
         'windows_ui builds the release UI and worker, runs the ui_manifest test, and verifies normal launch, read-only preview, cancelled UAC, and elevated-parent refusal without writing system state.'
         'Guest test files use C:\vmtest\<run-id> to avoid spaces in %TEMP%.'
@@ -114,13 +114,18 @@ if ($parseErrors.Count -gt 0) {
     exit 2
 }
 
-if (@('windows_read', 'windows_write', 'windows_ui') -notcontains $parameters.Test) {
-    [Console]::Error.WriteLine('Test must be windows_read, windows_write, or windows_ui.')
+function Test-WriteTest {
+    param([string]$Test)
+    @('windows_write', 'windows_registry') -contains $Test
+}
+
+if (@('windows_read', 'windows_write', 'windows_registry', 'windows_ui') -notcontains $parameters.Test) {
+    [Console]::Error.WriteLine('Test must be windows_read, windows_write, windows_registry, or windows_ui.')
     exit 2
 }
 
-if ($parameters.AllowWrite -and $parameters.Test -ne 'windows_write') {
-    [Console]::Error.WriteLine('-AllowWrite is only valid with -Test windows_write.')
+if ($parameters.AllowWrite -and -not (Test-WriteTest -Test $parameters.Test)) {
+    [Console]::Error.WriteLine('-AllowWrite is only valid with -Test windows_write or windows_registry.')
     exit 2
 }
 
@@ -131,7 +136,7 @@ if ([string]::IsNullOrWhiteSpace($parameters.Snapshot)) {
 
 function Get-GuestWriteGateValue {
     param([string]$Test, [bool]$AllowWrite, [AllowNull()][string]$HostValue)
-    if ($Test -eq 'windows_write' -and $AllowWrite -and $HostValue -ceq '1') {
+    if ((Test-WriteTest -Test $Test) -and $AllowWrite -and $HostValue -ceq '1') {
         return $HostValue
     }
     return $null
@@ -139,7 +144,7 @@ function Get-GuestWriteGateValue {
 
 $hostWriteGateValue = [System.Environment]::GetEnvironmentVariable('OPTIMI_VM_WRITE_TEST', 'Process')
 $script:WriteGateValue = Get-GuestWriteGateValue -Test $parameters.Test -AllowWrite $parameters.AllowWrite -HostValue $hostWriteGateValue
-$script:RunMode = if ($parameters.Test -eq 'windows_read') { 'read_only' } elseif ($parameters.Test -eq 'windows_ui') { 'non_destructive' } elseif ($null -ne $script:WriteGateValue) { 'destructive' } else { 'non_destructive' }
+$script:RunMode = if ($parameters.Test -eq 'windows_read') { 'read_only' } elseif ((Test-WriteTest -Test $parameters.Test) -and $null -ne $script:WriteGateValue) { 'destructive' } else { 'non_destructive' }
 
 $script:VmName = 'optimi-test'
 $script:VBoxManage = 'C:\Program Files\Oracle\VirtualBox\VBoxManage.exe'

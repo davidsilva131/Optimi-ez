@@ -95,9 +95,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-vm-harness.p
 
 `-h` shows help and `--dry-run` prints the plan without touching the VM or writing files. The current snapshot (name and UUID) must match `--snapshot` (default `after-ac6`); otherwise the harness aborts before stopping or restoring the VM. When it matches, the harness restores and verifies the snapshot before and after the test. `-Force` continues despite a mismatch and restores and starts the VM from the requested snapshot before the test.
 
-`--test windows_write` without both opt-ins — `-AllowWrite` and the host variable `OPTIMI_VM_WRITE_TEST=1` — runs without that variable in the guest. The test refuses before touching DiagTrack; the JSON records `mode: non_destructive` and the process exits with the test's refusal code. `-AllowWrite` alone or the host variable alone does not enable writes.
+`--test windows_write` and `--test windows_registry` without both opt-ins — `-AllowWrite` and the host variable `OPTIMI_VM_WRITE_TEST=1` — run without that variable in the guest. Each test refuses before writing — `windows_write` before touching DiagTrack and `windows_registry` before touching its registry fixture; the JSON records `mode: non_destructive` and the process exits with the test's refusal code. `-AllowWrite` alone or the host variable alone does not enable writes, and `-AllowWrite` is only accepted with a write test.
 
-To deliberately enable the destructive test, only in a disposable VM:
+To deliberately enable a destructive test (`windows_write` or `windows_registry`), only in a disposable VM:
 
 ```powershell
 $env:OPTIMI_VM_WRITE_TEST = '1'
@@ -105,7 +105,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-vm-harness.p
 Remove-Item Env:OPTIMI_VM_WRITE_TEST
 ```
 
-This combination passes the host value to the guest unchanged; the test applies and undoes DiagTrack. The guest process must also run at high integrity.
+This combination passes the host value to the guest unchanged; `windows_write` applies and undoes DiagTrack, and `windows_registry` writes, restores, and deletes its fixture registry value. The `windows_write` guest process must also run at high integrity.
 
 ## License
 
