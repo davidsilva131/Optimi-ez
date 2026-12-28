@@ -1513,6 +1513,19 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($WorkDirectory)) { $WorkDirectory = $PSScriptRoot }
+function Get-ConsentStartTimeUtcText {
+    param([System.Diagnostics.Process]$Process)
+    try {
+        return $Process.StartTime.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+    } catch { }
+    try {
+        $cimProcesses = @(Get-CimInstance -ClassName Win32_Process -Filter ("Name='consent.exe' AND ProcessId={0}" -f $Process.Id) -ErrorAction Stop)
+        if ($cimProcesses.Count -eq 1 -and $null -ne $cimProcesses[0].CreationDate) {
+            return ([System.DateTime]$cimProcesses[0].CreationDate).ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+        }
+    } catch { }
+    return $null
+}
 if ($Mode -eq 'consent-baseline') {
     $consentProcesses = @(Get-Process -Name 'consent' -ErrorAction SilentlyContinue)
     if ($consentProcesses.Count -eq 0) {
@@ -1520,10 +1533,8 @@ if ($Mode -eq 'consent-baseline') {
         exit 0
     }
     $details = @($consentProcesses | ForEach-Object {
-        $processStart = 'unknown'
-        try {
-            $processStart = $_.StartTime.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
-        } catch { }
+        $processStart = Get-ConsentStartTimeUtcText -Process $_
+        if ($null -eq $processStart) { $processStart = 'unknown' }
         "pid=$($_.Id) start_utc=$processStart"
     })
     Write-Output ('consent-present ' + ($details -join ';'))
@@ -1552,10 +1563,8 @@ if ($Mode -eq 'poll-consent') {
         exit 0
     }
     $consentProcess = $consentProcesses[0]
-    $consentStartText = $null
-    try {
-        $consentStartText = $consentProcess.StartTime.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
-    } catch {
+    $consentStartText = Get-ConsentStartTimeUtcText -Process $consentProcess
+    if ($null -eq $consentStartText) {
         Write-Output "consent-unverifiable pid=$($consentProcess.Id)"
         exit 0
     }
@@ -1594,9 +1603,12 @@ if ($Mode -eq 'verify-consent') {
         exit 0
     }
     $consentProcess = $consentProcesses[0]
-    $consentStartText = $null
+    $consentStartText = Get-ConsentStartTimeUtcText -Process $consentProcess
+    if ($null -eq $consentStartText) {
+        Write-Output "consent-unverifiable pid=$($consentProcess.Id)"
+        exit 0
+    }
     try {
-        $consentStartText = $consentProcess.StartTime.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
         $consentStartedAt = [System.DateTimeOffset]::Parse($consentStartText, [System.Globalization.CultureInfo]::InvariantCulture)
     } catch {
         Write-Output "consent-unverifiable pid=$($consentProcess.Id)"
