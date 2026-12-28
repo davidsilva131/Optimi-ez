@@ -3,12 +3,13 @@
 use std::path::{Path, PathBuf};
 
 use optimi_domain::adapter::SystemAdapter;
-use optimi_domain::command::{CommandOutcome, Consent, DomainService};
+use optimi_domain::command::{ActionConsent, CommandOutcome, DomainService, ProfileActionOutcome};
 use optimi_domain::id::{ProfileId, TransactionId};
 use optimi_domain::journal::{FileJournal, JournalKey};
 use optimi_domain::model::{
-    Disposition, Observation, Operation, OperationSnapshot, PlatformSupport,
+    Disposition, Observation, Operation, OperationSnapshot, PlatformSupport, VerifiedChange,
 };
+use optimi_domain::profile_run::ProfileSelectionSnapshot;
 use optimi_windows::WindowsSystemAdapter;
 
 const VM_WRITE_GATE: &str = "OPTIMI_VM_WRITE_TEST";
@@ -69,10 +70,21 @@ fn applies_and_restores_diagtrack_with_the_real_domain() {
     println!("diagtrack target={target:?}");
 
     let mut restore_on_exit = RestoreOnExit::new(journal_path.clone());
-    let consent = Consent {
-        preview_id: preview.id.clone(),
+    let selection = ProfileSelectionSnapshot {
+        profile_id: profile.clone(),
+        catalog_version: preview.catalog_version.clone(),
+        action_ids: preview
+            .actions
+            .iter()
+            .map(|preview_action| preview_action.action_id.clone())
+            .collect(),
     };
-    let change = completed(domain.apply(&preview.id, &consent));
+    let run = completed(domain.begin_profile_run(&selection));
+    let consent = ActionConsent {
+        preview_id: preview.id.clone(),
+        action_id: action.action_id.clone(),
+    };
+    let change = verified(domain.apply_action(&run.id, &preview.id, &consent));
     restore_on_exit.arm(change.transaction_id.clone());
     assert_eq!(change.action_id.as_str(), "diagtrack-privacy");
     assert_eq!(
@@ -88,7 +100,7 @@ fn applies_and_restores_diagtrack_with_the_real_domain() {
     );
     println!("diagtrack applied={applied:?}");
 
-    let undone = completed(domain.undo(&change.transaction_id));
+    let undone = completed(domain.restore_transaction(&change.transaction_id));
     restore_on_exit.disarm();
     assert_eq!(undone.transaction_id, change.transaction_id);
     assert_eq!(
@@ -142,6 +154,13 @@ fn completed<T: std::fmt::Debug>(outcome: CommandOutcome<T>) -> T {
     match outcome {
         CommandOutcome::Completed(value) => value,
         other => panic!("expected a completed outcome, got {other:?}"),
+    }
+}
+
+fn verified(outcome: CommandOutcome<ProfileActionOutcome>) -> VerifiedChange {
+    match outcome {
+        CommandOutcome::Completed(ProfileActionOutcome::Verified(change)) => change,
+        other => panic!("expected a verified profile action, got {other:?}"),
     }
 }
 
