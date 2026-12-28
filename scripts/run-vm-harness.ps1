@@ -94,7 +94,7 @@ function Show-Usage {
         'The current snapshot name and UUID must match the requested snapshot unless -Force is supplied.'
         'The harness restores and verifies the selected snapshot before and after each run.'
         'windows_write and windows_registry are destructive only with -AllowWrite and host OPTIMI_VM_WRITE_TEST=1; otherwise the guest variable is absent and the test refuses before writes.'
-        'windows_write also requires a high-integrity guest process.'
+        'When armed, windows_write launches the guest test elevated through a UAC-approved Start-Process -Verb RunAs, captures and approves the prompt, and records elevated integrity evidence.'
         'windows_ui builds the release UI and worker, runs the ui_manifest test, and verifies normal launch, read-only preview, cancelled UAC, and elevated-parent refusal without writing system state.'
         'Guest test files use C:\vmtest\<run-id> to avoid spaces in %TEMP%.'
         'All host-generated files, Cargo caches, and build outputs are kept under C:/Users/david/VMs/runs.'
@@ -145,6 +145,7 @@ function Get-GuestWriteGateValue {
 $hostWriteGateValue = [System.Environment]::GetEnvironmentVariable('OPTIMI_VM_WRITE_TEST', 'Process')
 $script:WriteGateValue = Get-GuestWriteGateValue -Test $parameters.Test -AllowWrite $parameters.AllowWrite -HostValue $hostWriteGateValue
 $script:RunMode = if ($parameters.Test -eq 'windows_read') { 'read_only' } elseif ((Test-WriteTest -Test $parameters.Test) -and $null -ne $script:WriteGateValue) { 'destructive' } else { 'non_destructive' }
+$elevatedWrite = ($parameters.Test -eq 'windows_write') -and ($null -ne $script:WriteGateValue)
 
 $script:VmName = 'optimi-test'
 $script:VBoxManage = 'C:\Program Files\Oracle\VirtualBox\VBoxManage.exe'
@@ -166,6 +167,13 @@ if ($parameters.DryRun) {
         [Console]::Out.WriteLine('Guest OPTIMI_VM_WRITE_TEST: <unset>')
     } else {
         [Console]::Out.WriteLine("Guest OPTIMI_VM_WRITE_TEST: $script:WriteGateValue")
+    }
+    if ($parameters.Test -eq 'windows_write') {
+        if ($null -eq $script:WriteGateValue) {
+            [Console]::Out.WriteLine('Launch: standard GuestControl run without OPTIMI_VM_WRITE_TEST; the test refuses before writing')
+        } else {
+            [Console]::Out.WriteLine('Elevated launch: UAC-approved Start-Process -Verb RunAs in the guest with consent.exe polling, UAC prompt screenshot, and keyboard approval')
+        }
     }
     [Console]::Out.WriteLine('Guest test directory: C:\vmtest\<run-id>')
     [Console]::Out.WriteLine("Force: $($parameters.Force)")
@@ -654,6 +662,24 @@ function Complete-VBoxBackground {
     $Run.Process.ExitCode
 }
 
+function Stop-VBoxBackground {
+    param($Run, [int]$TimeoutMilliseconds = 5000)
+    if (-not $Run.Process.HasExited) {
+        try { $Run.Process.Kill() } catch { }
+    }
+    $null = $Run.Process.WaitForExit($TimeoutMilliseconds)
+    $stdout = ''
+    $stderr = ''
+    try { $stdout = $Run.StdoutTask.Result } catch { }
+    try { $stderr = $Run.StderrTask.Result } catch { }
+    [System.IO.File]::WriteAllText($Run.StdoutPath, $stdout, $script:Utf8NoBom)
+    [System.IO.File]::WriteAllText($Run.StderrPath, $stderr, $script:Utf8NoBom)
+    if ($Run.Process.HasExited) {
+        return $Run.Process.ExitCode
+    }
+    return $null
+}
+
 function Invoke-CargoWithEnvironment {
     param(
         [string]$Executable,
@@ -727,6 +753,24 @@ function Wait-ForGuestPath {
     return $false
 }
 
+function Wait-ForGuestConsent {
+    param([string]$GuestScriptPath, [int]$TimeoutSeconds = 90, $ProcessToWatch)
+    $deadline = [System.DateTimeOffset]::UtcNow.AddSeconds($TimeoutSeconds)
+    $lastProbe = 'not attempted'
+    while ([System.DateTimeOffset]::UtcNow -lt $deadline) {
+        if ($null -ne $ProcessToWatch -and $ProcessToWatch.HasExited) {
+            return [pscustomobject]@{ Seen = $false; TriggerExited = $true; LastProbe = $lastProbe }
+        }
+        $probe = Invoke-GuestProcess -Executable 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $GuestScriptPath, '-Mode', 'poll-consent') -TimeoutMilliseconds 30000 -AllowFailure
+        $lastProbe = "exit=$($probe.ExitCode) output=$($probe.Output)"
+        if ($probe.Output -match 'consent-present') {
+            return [pscustomobject]@{ Seen = $true; TriggerExited = $false; LastProbe = $lastProbe }
+        }
+        Start-Sleep -Milliseconds 1000
+    }
+    return [pscustomobject]@{ Seen = $false; TriggerExited = $false; LastProbe = $lastProbe }
+}
+
 $startedAt = [System.DateTimeOffset]::UtcNow
 $runId = $startedAt.ToString('yyyyMMddTHHmmssfffZ', [System.Globalization.CultureInfo]::InvariantCulture) + '_' + $parameters.Test + '_' + [guid]::NewGuid().ToString('N')
 $runDirectory = Join-Path $script:RunsRoot $runId
@@ -773,6 +817,7 @@ $script:Record = [ordered]@{
         logged_in_users = $null
         execution_identity = $null
         integrity_groups = $null
+        elevated_integrity_groups = $null
     }
     build = [ordered]@{
         command = $null
@@ -805,6 +850,7 @@ $script:Record = [ordered]@{
         exit_code = $null
         stdout = $null
         stderr = $null
+        elevated = $null
     }
     commands = [ordered]@{
         restore_before = $null
@@ -813,10 +859,14 @@ $script:Record = [ordered]@{
         poweroff_before = $null
         copyto_binary = $null
         copyto_wrapper = $null
+        copyto_elevated_trigger = $null
         copyto_ui_executable = $null
         copyto_ui_worker = $null
         copyto_guest_script = $null
         test = $null
+        write_elevated_trigger = $null
+        write_uac_prompt_screenshot = $null
+        write_uac_approve_key = $null
         ui_normal_run = $null
         ui_elevated_trigger = $null
         uac_prompt_screenshot = $null
@@ -826,6 +876,7 @@ $script:Record = [ordered]@{
         copyfrom_stdout = $null
         copyfrom_stderr = $null
         copyfrom_exit_code = $null
+        copyfrom_elevated_integrity_groups = $null
         copyfrom_normal_result = $null
         copyfrom_elevated_result = $null
         poweroff_after = $null
@@ -921,9 +972,6 @@ try {
     if ($parameters.Test -eq 'windows_write') {
         $groupsResult = Invoke-GuestProcess -Executable 'C:\Windows\System32\whoami.exe' -Arguments @('/groups')
         $script:Record.guest.integrity_groups = $groupsResult.Output
-        if ($groupsResult.Output -notmatch 'S-1-16-12288') {
-            throw 'windows_write requires a high-integrity guest process. GuestControl did not provide an elevated token; refusing to run the write test.'
-        }
     }
     Write-RunRecord
 
@@ -1276,11 +1324,19 @@ try {
     $guestStdoutPath = Join-Path $guestWorkDirectory 'test.stdout'
     $guestStderrPath = Join-Path $guestWorkDirectory 'test.stderr'
     $guestExitCodePath = Join-Path $guestWorkDirectory 'test.exit-code'
+    $guestElevatedIntegrityPath = Join-Path $guestWorkDirectory 'elevated-integrity-groups.txt'
+    $guestTriggerPath = Join-Path $guestWorkDirectory 'elevate-write.ps1'
+    $guestElevatedMarkerPath = Join-Path $guestWorkDirectory 'elevated-write-trigger.marker'
     $hostWrapperPath = Join-Path $runDirectory 'run-test.cmd'
     $hostStdoutPath = Join-Path $runDirectory 'test.stdout'
     $hostStderrPath = Join-Path $runDirectory 'test.stderr'
     $hostExitCodePath = Join-Path $runDirectory 'test.exit-code'
-    foreach ($path in @($hostWrapperPath, $hostStdoutPath, $hostStderrPath, $hostExitCodePath)) {
+    $hostElevatedIntegrityPath = Join-Path $runDirectory 'elevated-integrity-groups.txt'
+    $hostTriggerPath = Join-Path $runDirectory 'elevate-write.ps1'
+    $hostTriggerStdoutPath = Join-Path $runDirectory 'elevated-write-trigger.stdout'
+    $hostTriggerStderrPath = Join-Path $runDirectory 'elevated-write-trigger.stderr'
+    $hostUacScreenshotPath = Join-Path $runDirectory 'uac-write-prompt.png'
+    foreach ($path in @($hostWrapperPath, $hostStdoutPath, $hostStderrPath, $hostExitCodePath, $hostElevatedIntegrityPath, $hostTriggerPath, $hostTriggerStdoutPath, $hostTriggerStderrPath, $hostUacScreenshotPath)) {
         Assert-RunPath -Path $path
     }
 
@@ -1305,6 +1361,11 @@ try {
         '@echo off'
         'setlocal'
         $writeGateLine
+    )
+    if ($elevatedWrite) {
+        $wrapperLines += ('"C:\Windows\System32\whoami.exe" /groups > "{0}"' -f $guestElevatedIntegrityPath)
+    }
+    $wrapperLines += @(
         ('"{0}" --ignored --nocapture --test-threads=1 1>"{1}" 2>"{2}"' -f $guestBinaryPath, $guestStdoutPath, $guestStderrPath)
         'set "testExit=%ERRORLEVEL%"'
         ('>"{0}" echo %testExit%' -f $guestExitCodePath)
@@ -1320,35 +1381,199 @@ try {
     $script:Record.commands.copyto_wrapper = @('VBoxManage', '--nologo') + $copyToWrapperArguments
     $null = Invoke-GuestFileTransfer -Arguments $copyToWrapperArguments
 
+    $authArguments = Get-GuestAuthArguments
     $testArguments = @('--ignored', '--nocapture', '--test-threads=1')
-    $script:Record.test.command = [ordered]@{
-        executable = 'C:\Windows\System32\cmd.exe'
-        arguments = @('/d', '/v:off', '/c', $guestWrapperCommand)
-        test_executable = $guestBinaryPath
-        test_arguments = $testArguments
-        wrapper = $guestWrapperPath
-        environment = [ordered]@{ OPTIMI_VM_WRITE_TEST = $gateValue }
+    if ($elevatedWrite) {
+        $triggerScriptText = @'
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('trigger', 'poll-consent')]
+    [string]$Mode,
+    [string]$Launcher = '',
+    [string]$WorkDirectory = ''
+)
+$ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($WorkDirectory)) { $WorkDirectory = $PSScriptRoot }
+if ($Mode -eq 'poll-consent') {
+    if (@(Get-Process -Name 'consent' -ErrorAction SilentlyContinue).Count -gt 0) {
+        Write-Output 'consent-present'
+    } else {
+        Write-Output 'consent-absent'
     }
-    $testGuestArguments = @(
-        'guestcontrol', $script:VmName, 'run',
-        '--exe=C:\Windows\System32\cmd.exe',
-        "--username=$script:GuestUserName",
-        "--passwordfile=$script:GuestPasswordFile",
-        '--wait-stdout', '--wait-stderr', '--timeout=900000'
-    )
-    if ($script:GuestDomain) {
-        $testGuestArguments += "--domain=$script:GuestDomain"
-    }
-    $testGuestArguments += @('--', '/d', '/v:off', '/c', $guestWrapperCommand)
-    $script:Record.commands.test = @('VBoxManage') + @('--nologo') + $testGuestArguments
-    $testRunResult = Invoke-VBox -Arguments $testGuestArguments
-    $script:Record.test.guestcontrol_exit_code = $testRunResult.ExitCode
-    $script:Record.test.guestcontrol_output = $testRunResult.Output
-    Write-RunRecord
+    exit 0
+}
+if ([string]::IsNullOrWhiteSpace($Launcher)) { throw 'Launcher is required.' }
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$marker = Join-Path $WorkDirectory 'elevated-write-trigger.marker'
+[System.IO.File]::WriteAllText($marker, (Get-Date).ToUniversalTime().ToString('o'), $utf8)
+Write-Output 'elevated-write-trigger: requesting UAC approval'
+$process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList @('/d', '/v:off', '/c', ('"' + $Launcher + '"')) -Verb RunAs -PassThru -Wait
+if ($null -eq $process) {
+    Write-Output 'elevated-write-trigger: elevated process handle was null'
+    exit 3
+}
+Write-Output "elevated-write-trigger: elevated exit=$($process.ExitCode)"
+exit $process.ExitCode
+'@
+        [System.IO.File]::WriteAllText($hostTriggerPath, $triggerScriptText, [System.Text.Encoding]::ASCII)
+        $copyToTriggerArguments = @('guestcontrol', $script:VmName, 'copyto') + $authArguments + @($hostTriggerPath, $guestTriggerPath)
+        $script:Record.commands.copyto_elevated_trigger = @('VBoxManage', '--nologo') + $copyToTriggerArguments
+        $null = Invoke-GuestFileTransfer -Arguments $copyToTriggerArguments
 
-    $authArguments = @("--username=$script:GuestUserName", "--passwordfile=$script:GuestPasswordFile")
-    if ($script:GuestDomain) {
-        $authArguments += "--domain=$script:GuestDomain"
+        $triggerScriptArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guestTriggerPath, '-Mode', 'trigger', '-Launcher', $guestWrapperPath, '-WorkDirectory', $guestWorkDirectory)
+        $triggerGuestArguments = @(
+            'guestcontrol', $script:VmName, 'run',
+            '--exe=C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+        ) + $authArguments + @(
+            '--wait-stdout', '--wait-stderr', '--timeout=900000', '--'
+        ) + $triggerScriptArguments
+        $script:Record.commands.write_elevated_trigger = @('VBoxManage', '--nologo') + $triggerGuestArguments
+        $script:Record.commands.test = @('VBoxManage', '--nologo') + $triggerGuestArguments
+        $script:Record.test.command = [ordered]@{
+            executable = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+            arguments = $triggerScriptArguments
+            elevated = $true
+            trigger = $guestTriggerPath
+            launcher = $guestWrapperPath
+            test_executable = $guestBinaryPath
+            test_arguments = $testArguments
+            wrapper = $guestWrapperPath
+            environment = [ordered]@{ OPTIMI_VM_WRITE_TEST = $gateValue }
+        }
+        $script:Record.test.elevated = [ordered]@{
+            launcher = $guestWrapperPath
+            trigger = $guestTriggerPath
+            trigger_marker_seen = $false
+            consent_process_seen = $false
+            uac_prompt_screenshot = $null
+            uac_approve_key = $false
+            trigger_exit_code = $null
+            trigger_stdout = $null
+            trigger_stderr = $null
+            integrity_groups_file = $null
+        }
+        Write-RunRecord
+
+        $triggerRun = Start-VBoxBackground -Arguments $triggerGuestArguments -StdoutPath $hostTriggerStdoutPath -StderrPath $hostTriggerStderrPath
+        $triggerProcess = $triggerRun.Process
+        $elevatedMarkerSeen = Wait-ForGuestPath -GuestPath $guestElevatedMarkerPath -TimeoutSeconds 60 -ProcessToWatch $triggerProcess
+        $script:Record.test.elevated.trigger_marker_seen = $elevatedMarkerSeen
+        Write-RunRecord
+        if (-not $elevatedMarkerSeen) {
+            $triggerExitCode = Stop-VBoxBackground -Run $triggerRun
+            $triggerStdout = Get-TextFileOrEmpty -Path $hostTriggerStdoutPath
+            $triggerStderr = Get-TextFileOrEmpty -Path $hostTriggerStderrPath
+            $script:Record.test.elevated.trigger_exit_code = $triggerExitCode
+            $script:Record.test.elevated.trigger_stdout = $triggerStdout
+            $script:Record.test.elevated.trigger_stderr = $triggerStderr
+            $script:Record.test.guestcontrol_exit_code = $triggerExitCode
+            Write-RunRecord
+            throw "Elevated windows_write trigger did not start in the guest (exit=$triggerExitCode). stdout: $triggerStdout stderr: $triggerStderr"
+        }
+
+        $consentPoll = Wait-ForGuestConsent -GuestScriptPath $guestTriggerPath -TimeoutSeconds 90 -ProcessToWatch $triggerProcess
+        if (-not $consentPoll.Seen) {
+            $triggerExitCode = Stop-VBoxBackground -Run $triggerRun
+            $triggerStdout = Get-TextFileOrEmpty -Path $hostTriggerStdoutPath
+            $triggerStderr = Get-TextFileOrEmpty -Path $hostTriggerStderrPath
+            $script:Record.test.elevated.trigger_exit_code = $triggerExitCode
+            $script:Record.test.elevated.trigger_stdout = $triggerStdout
+            $script:Record.test.elevated.trigger_stderr = $triggerStderr
+            $script:Record.test.guestcontrol_exit_code = $triggerExitCode
+            Write-RunRecord
+            $reason = if ($consentPoll.TriggerExited) { 'the elevated trigger exited before consent.exe appeared' } else { 'consent.exe did not appear within 90 seconds' }
+            throw "Elevated windows_write launch failed: $reason (last probe: $($consentPoll.LastProbe)). stdout: $triggerStdout stderr: $triggerStderr"
+        }
+        $script:Record.test.elevated.consent_process_seen = $true
+        Write-RunRecord
+
+        Start-Sleep -Seconds 2
+        $screenshotArguments = @('controlvm', $script:VmName, 'screenshotpng', $hostUacScreenshotPath)
+        $script:Record.commands.write_uac_prompt_screenshot = @('VBoxManage', '--nologo') + $screenshotArguments
+        $screenshotResult = Invoke-VBox -Arguments $screenshotArguments
+        if ($screenshotResult.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $hostUacScreenshotPath -PathType Leaf)) {
+            $null = Stop-VBoxBackground -Run $triggerRun
+            throw "Failed to capture the UAC prompt screenshot before approving the elevated windows_write launch (exit=$($screenshotResult.ExitCode)): $($screenshotResult.Output)"
+        }
+        $screenshotItem = Get-Item -LiteralPath $hostUacScreenshotPath
+        $script:Record.test.elevated.uac_prompt_screenshot = [ordered]@{
+            path = $hostUacScreenshotPath
+            sha256 = (Get-FileHash -LiteralPath $hostUacScreenshotPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            length = $screenshotItem.Length
+        }
+        $approveKeyArguments = @('controlvm', $script:VmName, 'keyboardputscancode', '38', '15', '95', 'b8')
+        $script:Record.commands.write_uac_approve_key = @('VBoxManage', '--nologo') + $approveKeyArguments
+        $approveResult = Invoke-VBox -Arguments $approveKeyArguments
+        if ($approveResult.ExitCode -ne 0) {
+            $null = Stop-VBoxBackground -Run $triggerRun
+            throw "Failed to approve the UAC prompt for the elevated windows_write launch (exit=$($approveResult.ExitCode)): $($approveResult.Output)"
+        }
+        $script:Record.test.elevated.uac_approve_key = $true
+        Write-RunRecord
+
+        if (-not $triggerProcess.WaitForExit(900000)) {
+            $null = Stop-VBoxBackground -Run $triggerRun
+            throw 'Elevated windows_write phase timed out in the guest.'
+        }
+        $triggerProcess.WaitForExit()
+        $triggerStdout = $triggerRun.StdoutTask.Result
+        $triggerStderr = $triggerRun.StderrTask.Result
+        [System.IO.File]::WriteAllText($hostTriggerStdoutPath, $triggerStdout, $script:Utf8NoBom)
+        [System.IO.File]::WriteAllText($hostTriggerStderrPath, $triggerStderr, $script:Utf8NoBom)
+        $triggerExitCode = $triggerProcess.ExitCode
+        $triggerOutput = $triggerStdout
+        if (-not [string]::IsNullOrEmpty($triggerStderr)) {
+            if (-not [string]::IsNullOrEmpty($triggerOutput)) {
+                $triggerOutput += [System.Environment]::NewLine
+            }
+            $triggerOutput += $triggerStderr
+        }
+        $script:Record.test.elevated.trigger_exit_code = $triggerExitCode
+        $script:Record.test.elevated.trigger_stdout = $triggerStdout
+        $script:Record.test.elevated.trigger_stderr = $triggerStderr
+        $script:Record.test.guestcontrol_exit_code = $triggerExitCode
+        $script:Record.test.guestcontrol_output = $triggerOutput
+        Write-RunRecord
+
+        $copyFromIntegrityArguments = @('guestcontrol', $script:VmName, 'copyfrom') + $authArguments + @($guestElevatedIntegrityPath, $hostElevatedIntegrityPath)
+        $script:Record.commands.copyfrom_elevated_integrity_groups = @('VBoxManage', '--nologo') + $copyFromIntegrityArguments
+        try {
+            $null = Invoke-GuestFileTransfer -Arguments $copyFromIntegrityArguments
+        } catch {
+            throw "Elevated windows_write launch did not produce elevated integrity evidence (trigger exit=$triggerExitCode): $($_.Exception.Message)"
+        }
+        $elevatedIntegrityGroups = [System.IO.File]::ReadAllText($hostElevatedIntegrityPath, [System.Text.Encoding]::UTF8)
+        $script:Record.guest.elevated_integrity_groups = $elevatedIntegrityGroups
+        $script:Record.test.elevated.integrity_groups_file = $hostElevatedIntegrityPath
+        Write-RunRecord
+        if ($elevatedIntegrityGroups -notmatch 'S-1-16-12288') {
+            throw 'Elevated windows_write launch did not produce a high-integrity token; S-1-16-12288 was not present in whoami /groups.'
+        }
+    } else {
+        $script:Record.test.command = [ordered]@{
+            executable = 'C:\Windows\System32\cmd.exe'
+            arguments = @('/d', '/v:off', '/c', $guestWrapperCommand)
+            test_executable = $guestBinaryPath
+            test_arguments = $testArguments
+            wrapper = $guestWrapperPath
+            environment = [ordered]@{ OPTIMI_VM_WRITE_TEST = $gateValue }
+        }
+        $testGuestArguments = @(
+            'guestcontrol', $script:VmName, 'run',
+            '--exe=C:\Windows\System32\cmd.exe',
+            "--username=$script:GuestUserName",
+            "--passwordfile=$script:GuestPasswordFile",
+            '--wait-stdout', '--wait-stderr', '--timeout=900000'
+        )
+        if ($script:GuestDomain) {
+            $testGuestArguments += "--domain=$script:GuestDomain"
+        }
+        $testGuestArguments += @('--', '/d', '/v:off', '/c', $guestWrapperCommand)
+        $script:Record.commands.test = @('VBoxManage') + @('--nologo') + $testGuestArguments
+        $testRunResult = Invoke-VBox -Arguments $testGuestArguments
+        $script:Record.test.guestcontrol_exit_code = $testRunResult.ExitCode
+        $script:Record.test.guestcontrol_output = $testRunResult.Output
+        Write-RunRecord
     }
     $script:Record.commands.copyfrom_stdout = @('VBoxManage', '--nologo', 'guestcontrol', $script:VmName, 'copyfrom') + $authArguments + @($guestStdoutPath, $hostStdoutPath)
     $copyFromStdoutArguments = @('guestcontrol', $script:VmName, 'copyfrom') + $authArguments + @($guestStdoutPath, $hostStdoutPath)

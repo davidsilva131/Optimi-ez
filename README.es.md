@@ -95,7 +95,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-vm-harness.p
 
 `-h` muestra la ayuda y `--dry-run` imprime el plan sin acceder a la VM ni escribir archivos. La instantánea actual (nombre y UUID) debe coincidir con `--snapshot` (por defecto, `after-ac6`); si no coincide, el arnés aborta antes de detener o restaurar la VM. Cuando coincide, restaura y verifica la instantánea antes y después de la prueba. `-Force` permite continuar ante una discrepancia y restablece e inicia la VM desde la instantánea pedida antes de la prueba.
 
-`--test windows_write` y `--test windows_registry` sin los dos opt-ins —`-AllowWrite` y la variable del host `OPTIMI_VM_WRITE_TEST=1`— se ejecutan sin esa variable en el guest. Cada prueba se niega antes de escribir —`windows_write` antes de tocar DiagTrack y `windows_registry` antes de tocar su fixture de registro—; el JSON registra `mode: non_destructive` y el proceso termina con el código de rechazo de la prueba. `-AllowWrite` por sí solo o la variable del host por sí sola no habilitan escrituras, y `-AllowWrite` solo se acepta con una prueba de escritura.
+`--test windows_write` y `--test windows_registry` sin los dos opt-ins —`-AllowWrite` y la variable del host `OPTIMI_VM_WRITE_TEST=1`— se ejecutan sin esa variable y sin elevación en el guest. Cada prueba se niega antes de escribir —`windows_write` antes de tocar DiagTrack y `windows_registry` antes de tocar su fixture de registro—; el JSON registra `mode: non_destructive` y el proceso termina con el código de rechazo de la prueba. `-AllowWrite` por sí solo o la variable del host por sí sola no habilitan escrituras, y `-AllowWrite` solo se acepta con una prueba de escritura.
 
 Para habilitar deliberadamente una prueba destructiva (`windows_write` o `windows_registry`), solo en una VM desechable:
 
@@ -105,7 +105,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-vm-harness.p
 Remove-Item Env:OPTIMI_VM_WRITE_TEST
 ```
 
-Esta combinación pasa el valor del host al guest sin modificarlo; `windows_write` aplica y deshace DiagTrack, y `windows_registry` escribe, restaura y elimina el valor de su fixture de registro. El proceso del guest de `windows_write` también debe tener integridad alta.
+Esta combinación pasa el valor del host al guest sin modificarlo; `windows_write` aplica y deshace DiagTrack, y `windows_registry` escribe, restaura y elimina el valor de su fixture de registro. Cuando `windows_write` está armado, el arnés escribe un lanzador `.cmd` en el directorio de trabajo del guest y lo dispara mediante `Start-Process -Verb RunAs`, sondea `consent.exe` en el guest, guarda una captura del aviso de UAC en el directorio de la ejecución, lo aprueba con el patrón de teclado, espera a que termine y copia stdout, stderr y el código de salida de la prueba de vuelta a `run.json`. El lanzador elevado también captura `whoami /groups` como evidencia de integridad; el arnés falla de forma ruidosa si el aviso de UAC no aparece o el lanzamiento elevado falla, y la instantánea se restaura y verifica después. `windows_registry` sigue por la ruta no elevada de GuestControl.
 
 ## Licencia
 
